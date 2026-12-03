@@ -626,5 +626,23 @@ namespace PROWESS_CRM.Models
         public DateTime? ChangedDate { get; set; }
     }
 
+
+    public class TenantResolutionDto
+    {
+        public int ClientId { get; set; }
+        public string CustomerCode { get; set; } = string.Empty;
+        public string ClientName { get; set; } = string.Empty;
+        public string CustomerStatus { get; set; } = string.Empty;
+        public string IsActive { get; set; } = "N";
+        public string ProductCode { get; set; } = "ERP";
+        public string DeploymentType { get; set; } = string.Empty;
+        public string TechConfigIsActive { get; set; } = "N";
+        public string? ConnectionString { get; set; }
+        public string? PublishedAppUrl { get; set; }
+        public string? ApiUrl { get; set; }
+        public bool IsAllowed { get; set; }
+        public string? RejectionReason { get; set; }
+    }
+
 }
 

@@ -20,6 +20,12 @@ namespace PROWESS_CRM.Services
         Task<IEnumerable<ClientDocumentDto>> GetDocumentsByClientIdAsync(int clientId, CancellationToken cancellationToken = default);
         Task<(byte[] FileBytes, string ContentType, string DownloadFileName)?> GetDocumentFileAsync(int documentId, CancellationToken cancellationToken = default);
         Task<bool> DeleteDocumentAsync(int documentId, int actorUserId = 1, CancellationToken cancellationToken = default);
+        Task<TenantResolutionDto?> ResolveTenantAsync(
+            string? customerCode,
+            int? clientId,
+            string productCode = "ERP",
+            string? expectedDeploymentType = null,
+            CancellationToken cancellationToken = default);
     }
 
     public class ClientRegistrationService : IClientRegistrationService
@@ -2346,6 +2352,192 @@ namespace PROWESS_CRM.Services
 
             int affected = await cmd.ExecuteNonQueryAsync(cancellationToken);
             return affected > 0;
+        }
+
+        public async Task<TenantResolutionDto?> ResolveTenantAsync(
+            string? customerCode,
+            int? clientId,
+            string productCode = "ERP",
+            string? expectedDeploymentType = null,
+            CancellationToken cancellationToken = default)
+        {
+            string normalizedCode = (customerCode ?? string.Empty).Trim();
+            string normalizedProduct = string.IsNullOrWhiteSpace(productCode)
+                ? "ERP"
+                : productCode.Trim().ToUpperInvariant();
+
+            if (string.IsNullOrWhiteSpace(normalizedCode) && (!clientId.HasValue || clientId.Value <= 0))
+            {
+                return null;
+            }
+
+            using var conn = await _connectionFactory.CreateConnectionAsync(cancellationToken);
+
+            const string masterSql = @"
+                SELECT TOP 1
+                    Client_Id,
+                    Customer_Code,
+                    Client_Name,
+                    ISNULL(Customer_Status, '') AS Customer_Status,
+                    ISNULL(Is_Active, 'N') AS Is_Active
+                FROM dbo.Client_Master WITH (NOLOCK)
+                WHERE (@ClientId IS NOT NULL AND Client_Id = @ClientId)
+                   OR (@ClientId IS NULL AND UPPER(LTRIM(RTRIM(ISNULL(Customer_Code, '')))) = UPPER(@CustomerCode));";
+
+            TenantResolutionDto? result = null;
+            using (var cmd = new SqlCommand(masterSql, conn))
+            {
+                cmd.Parameters.AddWithValue("@ClientId", clientId.HasValue && clientId.Value > 0 ? clientId.Value : DBNull.Value);
+                cmd.Parameters.AddWithValue("@CustomerCode", normalizedCode);
+
+                using var rdr = await cmd.ExecuteReaderAsync(cancellationToken);
+                if (await rdr.ReadAsync(cancellationToken))
+                {
+                    result = new TenantResolutionDto
+                    {
+                        ClientId = Convert.ToInt32(rdr["Client_Id"]),
+                        CustomerCode = rdr["Customer_Code"]?.ToString()?.Trim() ?? string.Empty,
+                        ClientName = rdr["Client_Name"]?.ToString()?.Trim() ?? string.Empty,
+                        CustomerStatus = rdr["Customer_Status"]?.ToString()?.Trim() ?? string.Empty,
+                        IsActive = NormalizeYN(rdr["Is_Active"]?.ToString(), "N"),
+                        ProductCode = normalizedProduct
+                    };
+                }
+            }
+
+            if (result == null)
+            {
+                return null;
+            }
+
+            if (!string.Equals(result.IsActive, "Y", StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(result.CustomerStatus, "Active", StringComparison.OrdinalIgnoreCase))
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Customer '{result.CustomerCode}' is not active (status: '{result.CustomerStatus}', active: '{result.IsActive}').";
+                return result;
+            }
+
+            const string techSql = @"
+                SELECT TOP 1
+                    Deployment_Type,
+                    Server_Host,
+                    Port,
+                    Database_Name,
+                    DB_User,
+                    DB_Password,
+                    Connection_String,
+                    Published_App_Url,
+                    Api_Url,
+                    ISNULL(Is_Active, 'N') AS Is_Active
+                FROM dbo.Client_Technical_Config WITH (NOLOCK)
+                WHERE Client_Id = @ClientId
+                  AND UPPER(LTRIM(RTRIM(ISNULL(Product_Code, '')))) = @ProductCode
+                ORDER BY CASE WHEN UPPER(ISNULL(Is_Active, 'N')) = 'Y' THEN 0 ELSE 1 END, Config_Id DESC;";
+
+            bool techFound = false;
+            string? serverHost = null;
+            int? port = null;
+            string? dbName = null;
+            string? dbUser = null;
+            string? dbPassword = null;
+            string? rawConnStr = null;
+
+            using (var tCmd = new SqlCommand(techSql, conn))
+            {
+                tCmd.Parameters.AddWithValue("@ClientId", result.ClientId);
+                tCmd.Parameters.AddWithValue("@ProductCode", normalizedProduct);
+
+                using var tRdr = await tCmd.ExecuteReaderAsync(cancellationToken);
+                if (await tRdr.ReadAsync(cancellationToken))
+                {
+                    techFound = true;
+                    result.DeploymentType = tRdr["Deployment_Type"]?.ToString()?.Trim() ?? string.Empty;
+                    result.TechConfigIsActive = NormalizeYN(tRdr["Is_Active"]?.ToString(), "N");
+                    result.PublishedAppUrl = tRdr["Published_App_Url"] as string;
+                    result.ApiUrl = tRdr["Api_Url"] as string;
+                    serverHost = tRdr["Server_Host"] as string;
+                    port = tRdr["Port"] == DBNull.Value ? null : Convert.ToInt32(tRdr["Port"]);
+                    dbName = tRdr["Database_Name"] as string;
+                    dbUser = tRdr["DB_User"] as string;
+                    dbPassword = tRdr["DB_Password"] as string;
+                    rawConnStr = tRdr["Connection_String"] as string;
+                }
+            }
+
+            if (!techFound)
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"No technical configuration found in Client_Technical_Config for product '{normalizedProduct}'.";
+                return result;
+            }
+
+            if (!string.Equals(result.TechConfigIsActive, "Y", StringComparison.OrdinalIgnoreCase))
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Technical configuration for '{normalizedProduct}' is inactive.";
+                return result;
+            }
+
+            if (!string.IsNullOrWhiteSpace(expectedDeploymentType) &&
+                !string.Equals(result.DeploymentType, expectedDeploymentType.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Customer '{result.CustomerCode}' is configured for '{result.DeploymentType}' deployment, not '{expectedDeploymentType.Trim()}'.";
+                return result;
+            }
+
+            string? resolvedConnStr = string.IsNullOrWhiteSpace(rawConnStr) ? null : rawConnStr.Trim();
+            if (!string.IsNullOrWhiteSpace(resolvedConnStr))
+            {
+                try
+                {
+                    var builder = new SqlConnectionStringBuilder(resolvedConnStr);
+                    if (!resolvedConnStr.Contains("MultipleActiveResultSets", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.MultipleActiveResultSets = true;
+                    }
+                    if (!resolvedConnStr.Contains("TrustServerCertificate", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.TrustServerCertificate = true;
+                    }
+                    resolvedConnStr = builder.ConnectionString;
+                }
+                catch
+                {
+                    // Keep trimmed raw connection string if custom keywords prevent parsing.
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(serverHost) &&
+                !string.IsNullOrWhiteSpace(serverHost) &&
+                !string.IsNullOrWhiteSpace(dbName) &&
+                !string.IsNullOrWhiteSpace(dbUser) &&
+                !string.IsNullOrWhiteSpace(dbPassword))
+            {
+                var builder = new SqlConnectionStringBuilder
+                {
+                    DataSource = port.HasValue && port.Value > 0 && port.Value != 1433
+                        ? $"{serverHost.Trim()},{port.Value}"
+                        : serverHost.Trim(),
+                    InitialCatalog = dbName.Trim(),
+                    UserID = dbUser.Trim(),
+                    Password = dbPassword,
+                    MultipleActiveResultSets = true,
+                    TrustServerCertificate = true
+                };
+                resolvedConnStr = builder.ConnectionString;
+            }
+
+            if (string.IsNullOrWhiteSpace(resolvedConnStr))
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"No valid database connection string configured for '{result.CustomerCode}' ({normalizedProduct}).";
+                return result;
+            }
+
+            result.ConnectionString = resolvedConnStr;
+            result.IsAllowed = true;
+            return result;
         }
     }
 }
