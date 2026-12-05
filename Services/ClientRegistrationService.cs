@@ -2,6 +2,7 @@ using System.Data;
 using System.Security.Cryptography;
 using Microsoft.Data.SqlClient;
 using PROWESS_CRM.Data;
+using PROWESS_CRM.Helpers;
 using PROWESS_CRM.Models;
 
 namespace PROWESS_CRM.Services
@@ -33,6 +34,7 @@ namespace PROWESS_CRM.Services
         private readonly IDbConnectionFactory _connectionFactory;
         private readonly ILogger<ClientRegistrationService> _logger;
         private readonly string _baseStoragePath;
+        private readonly string? _techEncryptionKey;
 
         public ClientRegistrationService(
             IDbConnectionFactory connectionFactory,
@@ -42,6 +44,138 @@ namespace PROWESS_CRM.Services
             _connectionFactory = connectionFactory;
             _logger = logger;
             _baseStoragePath = configuration["DocumentStorage:BasePath"] ?? @"C:\ProwessCRM\Uploads\ClientDocuments";
+            _techEncryptionKey = configuration["TechnicalConfigEncryption:Key"];
+        }
+
+        private string? EncryptTechField(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            return TechnicalConfigEncryptionHelper.Encrypt(value, _techEncryptionKey);
+        }
+
+        private string? DecryptTechField(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return value;
+            return TechnicalConfigEncryptionHelper.Decrypt(value, _techEncryptionKey);
+        }
+
+        private static string? BuildSqlConnectionString(
+            string? serverHost,
+            int? port,
+            string? dbName,
+            string? dbUser,
+            string? dbPassword)
+        {
+            if (string.IsNullOrWhiteSpace(serverHost) ||
+                string.IsNullOrWhiteSpace(dbName) ||
+                string.IsNullOrWhiteSpace(dbUser) ||
+                string.IsNullOrWhiteSpace(dbPassword))
+            {
+                return null;
+            }
+
+            var builder = new SqlConnectionStringBuilder
+            {
+                DataSource = port.HasValue && port.Value > 0 && port.Value != 1433
+                    ? $"{serverHost.Trim()},{port.Value}"
+                    : serverHost.Trim(),
+                InitialCatalog = dbName.Trim(),
+                UserID = dbUser.Trim(),
+                Password = dbPassword,
+                MultipleActiveResultSets = true,
+                TrustServerCertificate = true
+            };
+            return builder.ConnectionString;
+        }
+
+        private async Task UpsertTechnicalConfigAsync(
+            SqlConnection conn,
+            SqlTransaction transaction,
+            int clientId,
+            string? customerCode,
+            ClientTechnicalDto tc,
+            int actorUserId,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(tc.ProductCode)) return;
+
+            const string upsertTechSql = @"
+                IF EXISTS (SELECT 1 FROM dbo.Client_Technical_Config WHERE Client_Id = @ClientId AND Product_Code = @ProductCode)
+                BEGIN
+                    UPDATE dbo.Client_Technical_Config
+                    SET Deployment_Type   = @DeploymentType,
+                        SQL_Version       = @SqlVersion,
+                        Server_Host       = @ServerHost,
+                        Port              = @Port,
+                        Database_Name     = @DatabaseName,
+                        DB_User           = @DbUser,
+                        DB_Password       = @DbPassword,
+                        Connection_String = @ConnectionString,
+                        Published_App_Url = @PublishedAppUrl,
+                        Api_Url           = @ApiUrl,
+                        Is_Active         = @IsActive,
+                        Technical_Remarks = @TechnicalRemarks,
+                        Modified_By       = @CreatedBy,
+                        Modified_Date     = GETDATE()
+                    WHERE Client_Id = @ClientId AND Product_Code = @ProductCode;
+                END
+                ELSE
+                BEGIN
+                    INSERT INTO dbo.Client_Technical_Config (
+                        Client_Id, Product_Code, Deployment_Type, SQL_Version,
+                        Server_Host, Port, Database_Name, DB_User, DB_Password,
+                        Connection_String, Published_App_Url, Api_Url,
+                        Is_Active, Technical_Remarks, Created_By, Created_Date
+                    )
+                    VALUES (
+                        @ClientId, @ProductCode, @DeploymentType, @SqlVersion,
+                        @ServerHost, @Port, @DatabaseName, @DbUser, @DbPassword,
+                        @ConnectionString, @PublishedAppUrl, @ApiUrl,
+                        @IsActive, @TechnicalRemarks, @CreatedBy, GETDATE()
+                    );
+                END";
+
+            string prodCode = tc.ProductCode.Trim().ToUpperInvariant();
+            string deploy = string.IsNullOrWhiteSpace(tc.DeploymentType) ? "Cloud" : tc.DeploymentType.Trim();
+            // Constraint CK_Client_Tech_Deploy CHECK (Deployment_Type IN ('Cloud', 'Standalone'))
+            if (deploy != "Standalone") deploy = "Cloud";
+
+            string techActive = NormalizeYN(tc.IsActive, "Y");
+
+            string? plainServerHost = DecryptTechField(tc.ServerHost);
+            string? plainDbName = DecryptTechField(tc.DatabaseName);
+            string? plainDbUser = DecryptTechField(tc.DbUser);
+            string? plainDbPassword = DecryptTechField(tc.DbPassword);
+            string? plainConnStr = DecryptTechField(tc.ConnectionString);
+
+            string fallbackPrefix = !string.IsNullOrWhiteSpace(customerCode) ? customerCode.Trim() : clientId.ToString();
+            string resolvedDbName = string.IsNullOrWhiteSpace(plainDbName)
+                ? $"DB_{fallbackPrefix}_{prodCode}"
+                : plainDbName.Trim();
+
+            if (string.IsNullOrWhiteSpace(plainConnStr))
+            {
+                plainConnStr = BuildSqlConnectionString(plainServerHost, tc.Port, resolvedDbName, plainDbUser, plainDbPassword);
+            }
+
+            using var techCmd = new SqlCommand(upsertTechSql, conn, transaction);
+            techCmd.Parameters.AddWithValue("@ClientId", clientId);
+            techCmd.Parameters.AddWithValue("@ProductCode", prodCode);
+            techCmd.Parameters.AddWithValue("@DeploymentType", deploy);
+            techCmd.Parameters.AddWithValue("@SqlVersion", DbStr(tc.SqlVersion) ?? (object)"SQL Server 2022");
+            techCmd.Parameters.AddWithValue("@ServerHost", DbStr(EncryptTechField(plainServerHost)));
+            techCmd.Parameters.AddWithValue("@Port", DbVal(tc.Port ?? 1433));
+            techCmd.Parameters.AddWithValue("@DatabaseName", DbStr(EncryptTechField(resolvedDbName)));
+            techCmd.Parameters.AddWithValue("@DbUser", DbStr(EncryptTechField(plainDbUser)));
+            techCmd.Parameters.AddWithValue("@DbPassword", DbStr(EncryptTechField(plainDbPassword)));
+            techCmd.Parameters.AddWithValue("@ConnectionString", DbStr(EncryptTechField(plainConnStr)));
+            techCmd.Parameters.AddWithValue("@PublishedAppUrl", DbStr(tc.PublishedAppUrl));
+            techCmd.Parameters.AddWithValue("@ApiUrl", DbStr(tc.ApiUrl));
+            techCmd.Parameters.AddWithValue("@IsActive", techActive);
+            techCmd.Parameters.AddWithValue("@TechnicalRemarks", DbStr(tc.TechnicalRemarks));
+            techCmd.Parameters.AddWithValue("@CreatedBy", actorUserId);
+
+            await techCmd.ExecuteNonQueryAsync(cancellationToken);
         }
 
         private static string NormalizeYN(string? val, string defaultVal = "N")
@@ -509,34 +643,42 @@ namespace PROWESS_CRM.Services
 
                     foreach (var tc in dto.TechnicalConfigs)
                     {
-                        if (string.IsNullOrWhiteSpace(tc.ProductCode)) continue;
+                        //if (string.IsNullOrWhiteSpace(tc.ProductCode)) continue;
 
-                        string prodCode = tc.ProductCode.Trim().ToUpperInvariant();
-                        string deploy = string.IsNullOrWhiteSpace(tc.DeploymentType) ? "Cloud" : tc.DeploymentType.Trim();
-                        // Constraint CK_Client_Tech_Deploy CHECK (Deployment_Type IN ('Cloud', 'Standalone'))
-                        if (deploy != "Standalone") deploy = "Cloud";
+                        //string prodCode = tc.ProductCode.Trim().ToUpperInvariant();
+                        //string deploy = string.IsNullOrWhiteSpace(tc.DeploymentType) ? "Cloud" : tc.DeploymentType.Trim();
+                        //// Constraint CK_Client_Tech_Deploy CHECK (Deployment_Type IN ('Cloud', 'Standalone'))
+                        //if (deploy != "Standalone") deploy = "Cloud";
 
-                        string techActive = NormalizeYN(tc.IsActive, "Y");
-                        string dbName = string.IsNullOrWhiteSpace(tc.DatabaseName) ? $"DB_{customerCode}_{prodCode}" : tc.DatabaseName.Trim();
+                        //string techActive = NormalizeYN(tc.IsActive, "Y");
+                        //string dbName = string.IsNullOrWhiteSpace(tc.DatabaseName) ? $"DB_{customerCode}_{prodCode}" : tc.DatabaseName.Trim();
 
-                        using var techCmd = new SqlCommand(upsertTechSql, conn, transaction);
-                        techCmd.Parameters.AddWithValue("@ClientId", clientId);
-                        techCmd.Parameters.AddWithValue("@ProductCode", prodCode);
-                        techCmd.Parameters.AddWithValue("@DeploymentType", deploy);
-                        techCmd.Parameters.AddWithValue("@SqlVersion", DbStr(tc.SqlVersion) ?? (object)"SQL Server 2022");
-                        techCmd.Parameters.AddWithValue("@ServerHost", DbStr(tc.ServerHost));
-                        techCmd.Parameters.AddWithValue("@Port", DbVal(tc.Port ?? 1433));
-                        techCmd.Parameters.AddWithValue("@DatabaseName", dbName);
-                        techCmd.Parameters.AddWithValue("@DbUser", DbStr(tc.DbUser));
-                        techCmd.Parameters.AddWithValue("@DbPassword", DbStr(tc.DbPassword));
-                        techCmd.Parameters.AddWithValue("@ConnectionString", DbStr(tc.ConnectionString));
-                        techCmd.Parameters.AddWithValue("@PublishedAppUrl", DbStr(tc.PublishedAppUrl));
-                        techCmd.Parameters.AddWithValue("@ApiUrl", DbStr(tc.ApiUrl));
-                        techCmd.Parameters.AddWithValue("@IsActive", techActive);
-                        techCmd.Parameters.AddWithValue("@TechnicalRemarks", DbStr(tc.TechnicalRemarks));
-                        techCmd.Parameters.AddWithValue("@CreatedBy", actorUserId);
+                        //using var techCmd = new SqlCommand(upsertTechSql, conn, transaction);
+                        //techCmd.Parameters.AddWithValue("@ClientId", clientId);
+                        //techCmd.Parameters.AddWithValue("@ProductCode", prodCode);
+                        //techCmd.Parameters.AddWithValue("@DeploymentType", deploy);
+                        //techCmd.Parameters.AddWithValue("@SqlVersion", DbStr(tc.SqlVersion) ?? (object)"SQL Server 2022");
+                        //techCmd.Parameters.AddWithValue("@ServerHost", DbStr(tc.ServerHost));
+                        //techCmd.Parameters.AddWithValue("@Port", DbVal(tc.Port ?? 1433));
+                        //techCmd.Parameters.AddWithValue("@DatabaseName", dbName);
+                        //techCmd.Parameters.AddWithValue("@DbUser", DbStr(tc.DbUser));
+                        //techCmd.Parameters.AddWithValue("@DbPassword", DbStr(tc.DbPassword));
+                        //techCmd.Parameters.AddWithValue("@ConnectionString", DbStr(tc.ConnectionString));
+                        //techCmd.Parameters.AddWithValue("@PublishedAppUrl", DbStr(tc.PublishedAppUrl));
+                        //techCmd.Parameters.AddWithValue("@ApiUrl", DbStr(tc.ApiUrl));
+                        //techCmd.Parameters.AddWithValue("@IsActive", techActive);
+                        //techCmd.Parameters.AddWithValue("@TechnicalRemarks", DbStr(tc.TechnicalRemarks));
+                        //techCmd.Parameters.AddWithValue("@CreatedBy", actorUserId);
 
-                        await techCmd.ExecuteNonQueryAsync(cancellationToken);
+                        //await techCmd.ExecuteNonQueryAsync(cancellationToken);
+                        await UpsertTechnicalConfigAsync(
+                           conn,
+                           transaction,
+                           clientId,
+                           customerCode,
+                           tc,
+                           actorUserId,
+                           cancellationToken);
                     }
                 }
 
@@ -1021,12 +1163,12 @@ namespace PROWESS_CRM.Services
                         ProductCode = tr["Product_Code"]?.ToString()?.Trim() ?? "ERP",
                         DeploymentType = tr["Deployment_Type"]?.ToString()?.Trim() ?? "Cloud",
                         SqlVersion = tr["SQL_Version"] as string ?? "SQL Server 2022",
-                        ServerHost = tr["Server_Host"] as string,
+                        ServerHost = DecryptTechField(tr["Server_Host"] as string),
                         Port = tr["Port"] == DBNull.Value ? 1433 : Convert.ToInt32(tr["Port"]),
-                        DatabaseName = tr["Database_Name"]?.ToString() ?? string.Empty,
-                        DbUser = tr["DB_User"] as string,
-                        DbPassword = tr["DB_Password"] as string,
-                        ConnectionString = tr["Connection_String"] as string,
+                        DatabaseName = DecryptTechField(tr["Database_Name"] as string) ?? string.Empty,
+                        DbUser = DecryptTechField(tr["DB_User"] as string),
+                        DbPassword = DecryptTechField(tr["DB_Password"] as string),
+                        ConnectionString = DecryptTechField(tr["Connection_String"] as string),
                         PublishedAppUrl = tr["Published_App_Url"] as string,
                         ApiUrl = tr["Api_Url"] as string,
                         IsActive = tr["Is_Active"]?.ToString()?.Trim() ?? "Y",
@@ -2109,26 +2251,38 @@ namespace PROWESS_CRM.Services
                         END";
 
                     var tc = dto.UpdatedConfig;
-                    string deploy = tc.DeploymentType == "Standalone" ? "Standalone" : "Cloud";
-                    string dbName = string.IsNullOrWhiteSpace(tc.DatabaseName) ? $"DB_{dto.ClientId}_{prodCode}" : tc.DatabaseName.Trim();
+                    //string deploy = tc.DeploymentType == "Standalone" ? "Standalone" : "Cloud";
+                    //string dbName = string.IsNullOrWhiteSpace(tc.DatabaseName) ? $"DB_{dto.ClientId}_{prodCode}" : tc.DatabaseName.Trim();
 
-                    using var tCmd = new SqlCommand(upsertTechSql, conn, transaction);
-                    tCmd.Parameters.AddWithValue("@ClientId", dto.ClientId);
-                    tCmd.Parameters.AddWithValue("@ProductCode", prodCode);
-                    tCmd.Parameters.AddWithValue("@DeploymentType", deploy);
-                    tCmd.Parameters.AddWithValue("@SqlVersion", DbStr(tc.SqlVersion) ?? (object)"SQL Server 2022");
-                    tCmd.Parameters.AddWithValue("@ServerHost", DbStr(tc.ServerHost));
-                    tCmd.Parameters.AddWithValue("@Port", DbVal(tc.Port ?? 1433));
-                    tCmd.Parameters.AddWithValue("@DatabaseName", dbName);
-                    tCmd.Parameters.AddWithValue("@DbUser", DbStr(tc.DbUser));
-                    tCmd.Parameters.AddWithValue("@DbPassword", DbStr(tc.DbPassword));
-                    tCmd.Parameters.AddWithValue("@ConnectionString", DbStr(tc.ConnectionString));
-                    tCmd.Parameters.AddWithValue("@PublishedAppUrl", DbStr(tc.PublishedAppUrl));
-                    tCmd.Parameters.AddWithValue("@ApiUrl", DbStr(tc.ApiUrl));
-                    tCmd.Parameters.AddWithValue("@IsActive", NormalizeYN(tc.IsActive, "Y"));
-                    tCmd.Parameters.AddWithValue("@TechnicalRemarks", DbStr(tc.TechnicalRemarks));
-                    tCmd.Parameters.AddWithValue("@CreatedBy", actor);
-                    await tCmd.ExecuteNonQueryAsync(cancellationToken);
+                    //using var tCmd = new SqlCommand(upsertTechSql, conn, transaction);
+                    //tCmd.Parameters.AddWithValue("@ClientId", dto.ClientId);
+                    //tCmd.Parameters.AddWithValue("@ProductCode", prodCode);
+                    //tCmd.Parameters.AddWithValue("@DeploymentType", deploy);
+                    //tCmd.Parameters.AddWithValue("@SqlVersion", DbStr(tc.SqlVersion) ?? (object)"SQL Server 2022");
+                    //tCmd.Parameters.AddWithValue("@ServerHost", DbStr(tc.ServerHost));
+                    //tCmd.Parameters.AddWithValue("@Port", DbVal(tc.Port ?? 1433));
+                    //tCmd.Parameters.AddWithValue("@DatabaseName", dbName);
+                    //tCmd.Parameters.AddWithValue("@DbUser", DbStr(tc.DbUser));
+                    //tCmd.Parameters.AddWithValue("@DbPassword", DbStr(tc.DbPassword));
+                    //tCmd.Parameters.AddWithValue("@ConnectionString", DbStr(tc.ConnectionString));
+                    //tCmd.Parameters.AddWithValue("@PublishedAppUrl", DbStr(tc.PublishedAppUrl));
+                    //tCmd.Parameters.AddWithValue("@ApiUrl", DbStr(tc.ApiUrl));
+                    //tCmd.Parameters.AddWithValue("@IsActive", NormalizeYN(tc.IsActive, "Y"));
+                    //tCmd.Parameters.AddWithValue("@TechnicalRemarks", DbStr(tc.TechnicalRemarks));
+                    //tCmd.Parameters.AddWithValue("@CreatedBy", actor);
+                    //await tCmd.ExecuteNonQueryAsync(cancellationToken);
+                    if (string.IsNullOrWhiteSpace(tc.ProductCode))
+                    {
+                        tc.ProductCode = prodCode;
+                    }
+                    await UpsertTechnicalConfigAsync(
+                        conn,
+                        transaction,
+                        dto.ClientId,
+                        null,
+                        tc,
+                        actorUserId,
+                        cancellationToken);
                 }
 
                 await transaction.CommitAsync(cancellationToken);
@@ -2487,8 +2641,24 @@ namespace PROWESS_CRM.Services
                 return result;
             }
 
+            try
+            {
+                serverHost = DecryptTechField(serverHost);
+                dbName = DecryptTechField(dbName);
+                dbUser = DecryptTechField(dbUser);
+                dbPassword = DecryptTechField(dbPassword);
+                rawConnStr = DecryptTechField(rawConnStr);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to decrypt Client_Technical_Config for Client_Id={ClientId}, Product={ProductCode}", result.ClientId, normalizedProduct);
+                result.IsAllowed = false;
+                result.RejectionReason = "Failed to decrypt tenant database configuration.";
+                return result;
+            }
+
             string? resolvedConnStr = string.IsNullOrWhiteSpace(rawConnStr) ? null : rawConnStr.Trim();
-            if (!string.IsNullOrWhiteSpace(resolvedConnStr))
+              if (!string.IsNullOrWhiteSpace(resolvedConnStr))
             {
                 try
                 {
@@ -2508,24 +2678,28 @@ namespace PROWESS_CRM.Services
                     // Keep trimmed raw connection string if custom keywords prevent parsing.
                 }
             }
-            else if (!string.IsNullOrWhiteSpace(serverHost) &&
-                !string.IsNullOrWhiteSpace(serverHost) &&
-                !string.IsNullOrWhiteSpace(dbName) &&
-                !string.IsNullOrWhiteSpace(dbUser) &&
-                !string.IsNullOrWhiteSpace(dbPassword))
+            //else if (!string.IsNullOrWhiteSpace(serverHost) &&
+            //    !string.IsNullOrWhiteSpace(serverHost) &&
+            //    !string.IsNullOrWhiteSpace(dbName) &&
+            //    !string.IsNullOrWhiteSpace(dbUser) &&
+            //    !string.IsNullOrWhiteSpace(dbPassword))
+            //{
+            //    var builder = new SqlConnectionStringBuilder
+            //    {
+            //        DataSource = port.HasValue && port.Value > 0 && port.Value != 1433
+            //            ? $"{serverHost.Trim()},{port.Value}"
+            //            : serverHost.Trim(),
+            //        InitialCatalog = dbName.Trim(),
+            //        UserID = dbUser.Trim(),
+            //        Password = dbPassword,
+            //        MultipleActiveResultSets = true,
+            //        TrustServerCertificate = true
+            //    };
+            //    resolvedConnStr = builder.ConnectionString;
+            //}
+            else
             {
-                var builder = new SqlConnectionStringBuilder
-                {
-                    DataSource = port.HasValue && port.Value > 0 && port.Value != 1433
-                        ? $"{serverHost.Trim()},{port.Value}"
-                        : serverHost.Trim(),
-                    InitialCatalog = dbName.Trim(),
-                    UserID = dbUser.Trim(),
-                    Password = dbPassword,
-                    MultipleActiveResultSets = true,
-                    TrustServerCertificate = true
-                };
-                resolvedConnStr = builder.ConnectionString;
+                resolvedConnStr = BuildSqlConnectionString(serverHost, port, dbName, dbUser, dbPassword);
             }
 
             if (string.IsNullOrWhiteSpace(resolvedConnStr))

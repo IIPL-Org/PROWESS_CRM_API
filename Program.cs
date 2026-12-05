@@ -146,7 +146,7 @@ app.Use(async (context, next) =>
 app.UseSwagger();
 app.UseSwaggerUI(c =>
 {
-    c.SwaggerEndpoint("./v1/swagger.json", "Payroll CRM API v1");
+    c.SwaggerEndpoint("./v1/swagger.json", "Prowess360 CRM API v1");
     c.RoutePrefix = "swagger";
 });
 
