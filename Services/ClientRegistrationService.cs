@@ -2709,7 +2709,15 @@ namespace PROWESS_CRM.Services
                 return result;
             }
 
-            result.ConnectionString = resolvedConnStr;
+            string? encryptedConnStr = EncryptTechField(resolvedConnStr);
+            if (string.IsNullOrWhiteSpace(encryptedConnStr))
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Failed to encrypt database connection string for '{result.CustomerCode}' ({normalizedProduct}).";
+                return result;
+            }
+
+            result.ConnectionString = encryptedConnStr;
             result.IsAllowed = true;
             return result;
         }
