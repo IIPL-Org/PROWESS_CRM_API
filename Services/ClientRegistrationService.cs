@@ -9,6 +9,11 @@ namespace PROWESS_CRM.Services
     public interface IClientRegistrationService
     {
         Task<ClientRegistrationResponseDto> SaveClientRegistrationAsync(ClientRegistrationRequestDto dto, CancellationToken cancellationToken = default);
+        Task<ClientRegistrationResponseDto> SaveClientRegistrationInTransactionAsync(
+            ClientRegistrationRequestDto dto,
+            SqlConnection conn,
+            SqlTransaction transaction,
+            CancellationToken cancellationToken = default);
         Task<ClientRegistrationResponseDto?> GetClientRegistrationByIdAsync(int clientId, CancellationToken cancellationToken = default);
         Task<IEnumerable<ClientRegistrationResponseDto>> GetAllClientRegistrationsAsync(CancellationToken cancellationToken = default);
         Task<IEnumerable<ClientSearchRowDto>> SearchClientsAsync(ClientSearchFilterDto? filter = null, CancellationToken cancellationToken = default);
@@ -32,6 +37,7 @@ namespace PROWESS_CRM.Services
     {
         private readonly IDbConnectionFactory _connectionFactory;
         private readonly ILogger<ClientRegistrationService> _logger;
+        private readonly IConfiguration _configuration;
         private readonly string _baseStoragePath;
 
         public ClientRegistrationService(
@@ -41,6 +47,7 @@ namespace PROWESS_CRM.Services
         {
             _connectionFactory = connectionFactory;
             _logger = logger;
+            _configuration = configuration;
             _baseStoragePath = configuration["DocumentStorage:BasePath"] ?? @"C:\ProwessCRM\Uploads\ClientDocuments";
         }
 
@@ -73,6 +80,40 @@ namespace PROWESS_CRM.Services
 
             try
             {
+                var coreResult = await SaveClientRegistrationInTransactionAsync(dto, conn, transaction, cancellationToken);
+
+                // =========================================================================
+                // 9. COMMIT TRANSACTION (All tables succeeded)
+                // =========================================================================
+                await transaction.CommitAsync(cancellationToken);
+                _logger.LogInformation("Successfully saved Client Registration for Client_Id={ClientId}, Customer_Code={CustomerCode}", coreResult.ClientId, coreResult.CustomerCode);
+
+                var saved = await GetClientRegistrationByIdAsync(coreResult.ClientId, cancellationToken);
+                return saved ?? coreResult;
+            }
+            catch (Exception ex)
+            {
+                // Rollback all changes across Client_Master, Client_Contact, Client_Branch, and Client_Commercial
+                try
+                {
+                    await transaction.RollbackAsync(cancellationToken);
+                }
+                catch (Exception rbEx)
+                {
+                    _logger.LogError(rbEx, "Error rolling back transaction during Client Registration");
+                }
+
+                _logger.LogError(ex, "Transaction rolled back for Client Registration ({ClientName})", dto.ClientName);
+                throw;
+            }
+        }
+
+        public async Task<ClientRegistrationResponseDto> SaveClientRegistrationInTransactionAsync(
+            ClientRegistrationRequestDto dto,
+            SqlConnection conn,
+            SqlTransaction transaction,
+            CancellationToken cancellationToken = default)
+        {
                 int clientId = dto.ClientId.GetValueOrDefault(0);
                 bool isNew = clientId <= 0;
                 if (dto.CreatedBy <= 0)
@@ -755,35 +796,12 @@ namespace PROWESS_CRM.Services
                     }
                 }
 
-                // =========================================================================
-                // 9. COMMIT TRANSACTION (All tables succeeded)
-                // =========================================================================
-                await transaction.CommitAsync(cancellationToken);
-                _logger.LogInformation("Successfully saved Client Registration for Client_Id={ClientId}, Customer_Code={CustomerCode}", clientId, customerCode);
-
-                var saved = await GetClientRegistrationByIdAsync(clientId, cancellationToken);
-                return saved ?? new ClientRegistrationResponseDto
+                return new ClientRegistrationResponseDto
                 {
                     ClientId = clientId,
                     CustomerCode = customerCode,
                     ClientName = dto.ClientName
                 };
-            }
-            catch (Exception ex)
-            {
-                // Rollback all changes across Client_Master, Client_Contact, Client_Branch, and Client_Commercial
-                try
-                {
-                    await transaction.RollbackAsync(cancellationToken);
-                }
-                catch (Exception rbEx)
-                {
-                    _logger.LogError(rbEx, "Error rolling back transaction during Client Registration");
-                }
-
-                _logger.LogError(ex, "Transaction rolled back for Client Registration ({ClientName})", dto.ClientName);
-                throw;
-            }
         }
 
         private static void BindMasterParameters(
@@ -2410,13 +2428,289 @@ namespace PROWESS_CRM.Services
                 return null;
             }
 
-            if (!string.Equals(result.IsActive, "Y", StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(result.CustomerStatus, "Active", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(result.IsActive, "Y", StringComparison.OrdinalIgnoreCase))
             {
                 result.IsAllowed = false;
-                result.RejectionReason = $"Customer '{result.CustomerCode}' is not active (status: '{result.CustomerStatus}', active: '{result.IsActive}').";
+                result.RejectionReason = $"Customer '{result.CustomerCode}' is inactive in CRM.";
                 return result;
             }
+
+            bool isCustomerActiveOrTrial =
+                string.Equals(result.CustomerStatus, "Active", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(result.CustomerStatus, "Trial", StringComparison.OrdinalIgnoreCase);
+
+            if (!isCustomerActiveOrTrial)
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Customer '{result.CustomerCode}' is not active or on trial (status: '{result.CustomerStatus}').";
+                return result;
+            }
+
+            // 1. Check product-level subscription entitlement (supports partial conversion per product)
+            var subInfo = await GetProductSubscriptionAsync(conn, result.ClientId, normalizedProduct, cancellationToken);
+            if (subInfo != null)
+            {
+                if (!string.Equals(subInfo.Value.IsActive, "Y", StringComparison.OrdinalIgnoreCase))
+                {
+                    result.IsAllowed = false;
+                    result.RejectionReason = $"Subscription for product '{normalizedProduct}' is inactive.";
+                    return result;
+                }
+
+                string subType = subInfo.Value.SubscriptionType;
+                string subStatus = subInfo.Value.SubscriptionStatus;
+
+                bool isTrialEntitlement =
+                    string.Equals(subType, "Trial", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(subStatus, "Trial", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(subStatus, "Pending Approval", StringComparison.OrdinalIgnoreCase);
+
+                if (isTrialEntitlement)
+                {
+                    return await ResolveTrialTenantAsync(conn, result, normalizedProduct, expectedDeploymentType, cancellationToken);
+                }
+
+                if (string.Equals(subStatus, "Suspended", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(subStatus, "Cancelled", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(subStatus, "Expired", StringComparison.OrdinalIgnoreCase))
+                {
+                    result.IsAllowed = false;
+                    result.RejectionReason = $"Subscription for product '{normalizedProduct}' is '{subStatus}'.";
+                    return result;
+                }
+
+                // Active paid subscription -> resolve via Client_Technical_Config
+                return await ResolvePaidTechnicalConfigAsync(conn, result, normalizedProduct, expectedDeploymentType, cancellationToken);
+            }
+
+            // 2. Fallback: if Customer_Status is Trial (or has a Client_Trial_Details row), resolve via Trial path
+            if (string.Equals(result.CustomerStatus, "Trial", StringComparison.OrdinalIgnoreCase))
+            {
+                return await ResolveTrialTenantAsync(conn, result, normalizedProduct, expectedDeploymentType, cancellationToken);
+            }
+
+            // 3. Legacy Active paid customer without Client_Subscription row -> preserve existing Client_Technical_Config path
+            return await ResolvePaidTechnicalConfigAsync(conn, result, normalizedProduct, expectedDeploymentType, cancellationToken);
+        }
+
+        private static async Task<(string SubscriptionType, string SubscriptionStatus, string IsActive)?> GetProductSubscriptionAsync(
+            SqlConnection conn,
+            int clientId,
+            string normalizedProduct,
+            CancellationToken cancellationToken)
+        {
+            const string subSql = @"
+                SELECT TOP 1
+                    ISNULL(Subscription_Type, '') AS Subscription_Type,
+                    ISNULL(Subscription_Status, '') AS Subscription_Status,
+                    ISNULL(Is_Active, 'N') AS Is_Active
+                FROM dbo.Client_Subscription WITH (NOLOCK)
+                WHERE Client_Id = @ClientId
+                  AND UPPER(LTRIM(RTRIM(ISNULL(Product_Code, '')))) = @ProductCode
+                ORDER BY Subscription_Id DESC;";
+
+            using var cmd = new SqlCommand(subSql, conn);
+            cmd.Parameters.AddWithValue("@ClientId", clientId);
+            cmd.Parameters.AddWithValue("@ProductCode", normalizedProduct);
+
+            using var rdr = await cmd.ExecuteReaderAsync(cancellationToken);
+            if (!await rdr.ReadAsync(cancellationToken))
+            {
+                return null;
+            }
+
+            return (
+                rdr["Subscription_Type"]?.ToString()?.Trim() ?? string.Empty,
+                rdr["Subscription_Status"]?.ToString()?.Trim() ?? string.Empty,
+                NormalizeYN(rdr["Is_Active"]?.ToString(), "N")
+            );
+        }
+
+        private async Task<TenantResolutionDto> ResolveTrialTenantAsync(
+            SqlConnection conn,
+            TenantResolutionDto result,
+            string normalizedProduct,
+            string? expectedDeploymentType,
+            CancellationToken cancellationToken)
+        {
+            if (!string.IsNullOrWhiteSpace(expectedDeploymentType) &&
+                !string.Equals("Trial", expectedDeploymentType.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals("Cloud", expectedDeploymentType.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Trial customer '{result.CustomerCode}' is not configured for '{expectedDeploymentType.Trim()}' deployment.";
+                return result;
+            }
+
+            const string trialSql = @"
+                IF OBJECT_ID('dbo.Client_Trial_Details', 'U') IS NOT NULL
+                BEGIN
+                    SELECT TOP 1
+                        t.Trial_Id,
+                        ISNULL(t.Trial_Status, '') AS Trial_Status,
+                        t.Trial_End_Date,
+                        t.Trial_Database_Key,
+                        t.Trial_Database_Name
+                    FROM dbo.Client_Trial_Details t WITH (NOLOCK)
+                    INNER JOIN dbo.Product_Master p WITH (NOLOCK) ON p.Product_Id = t.Product_Id
+                    WHERE t.Client_Id = @ClientId
+                      AND UPPER(LTRIM(RTRIM(ISNULL(p.Product_Code, '')))) = @ProductCode
+                    ORDER BY t.Trial_Id DESC;
+                END";
+
+            int trialId = 0;
+            string trialStatus = string.Empty;
+            DateTime? trialEndDate = null;
+            string? trialDbKey = null;
+            string? trialDbName = null;
+            bool trialFound = false;
+
+            using (var cmd = new SqlCommand(trialSql, conn))
+            {
+                cmd.Parameters.AddWithValue("@ClientId", result.ClientId);
+                cmd.Parameters.AddWithValue("@ProductCode", normalizedProduct);
+
+                using var rdr = await cmd.ExecuteReaderAsync(cancellationToken);
+                if (await rdr.ReadAsync(cancellationToken))
+                {
+                    trialFound = true;
+                    trialId = Convert.ToInt32(rdr["Trial_Id"]);
+                    trialStatus = rdr["Trial_Status"]?.ToString()?.Trim().ToUpperInvariant() ?? string.Empty;
+                    trialEndDate = rdr["Trial_End_Date"] == DBNull.Value ? null : Convert.ToDateTime(rdr["Trial_End_Date"]);
+                    trialDbKey = rdr["Trial_Database_Key"] as string;
+                    trialDbName = rdr["Trial_Database_Name"] as string;
+                }
+            }
+
+            if (!trialFound)
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Product '{normalizedProduct}' is not subscribed or has no trial record for '{result.CustomerCode}'.";
+                return result;
+            }
+
+            if (trialStatus == "SUSPENDED")
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Trial for product '{normalizedProduct}' is suspended.";
+                return result;
+            }
+
+            if (trialStatus == "REJECTED")
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Trial for product '{normalizedProduct}' was rejected.";
+                return result;
+            }
+
+            if (trialStatus == "EXPIRED" || (trialEndDate.HasValue && trialEndDate.Value < DateTime.Now))
+            {
+                if (trialStatus == "ACTIVE" && trialId > 0)
+                {
+                    const string expireSql = @"
+                        UPDATE dbo.Client_Trial_Details
+                        SET Trial_Status = 'EXPIRED', Expired_Date = GETDATE(), Modified_Date = GETDATE()
+                        WHERE Trial_Id = @TrialId AND Trial_Status = 'ACTIVE';";
+                    using var expCmd = new SqlCommand(expireSql, conn);
+                    expCmd.Parameters.AddWithValue("@TrialId", trialId);
+                    await expCmd.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                result.IsAllowed = false;
+                result.RejectionReason = $"Trial for product '{normalizedProduct}' has expired.";
+                return result;
+            }
+
+            if (trialStatus != "ACTIVE")
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Trial for product '{normalizedProduct}' is not active (status: '{trialStatus}').";
+                return result;
+            }
+
+            string? resolvedDummyConn = null;
+            string? provServerConn = _configuration["TrialProvisioning:ServerConnectionString"];
+
+            if (!string.IsNullOrWhiteSpace(trialDbName) && !string.IsNullOrWhiteSpace(provServerConn))
+            {
+                string? primaryCrmConn = _configuration.GetConnectionString("DefaultConnection");
+                if (!string.IsNullOrWhiteSpace(primaryCrmConn) &&
+                    string.Equals(provServerConn.Trim(), primaryCrmConn.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    result.IsAllowed = false;
+                    result.RejectionReason = "Security block: TrialProvisioning cannot point to the primary CRM database.";
+                    return result;
+                }
+
+                var builder = new SqlConnectionStringBuilder(provServerConn.Trim())
+                {
+                    InitialCatalog = trialDbName.Trim(),
+                    MultipleActiveResultSets = true,
+                    TrustServerCertificate = true
+                };
+                resolvedDummyConn = builder.ConnectionString;
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(trialDbKey))
+                {
+                    result.IsAllowed = false;
+                    result.RejectionReason = $"Missing trial database mapping for '{normalizedProduct}'.";
+                    return result;
+                }
+
+                string normalizedKey = trialDbKey.Trim();
+                string? rawDummyConn = _configuration[$"TrialDatabases:{normalizedKey}"];
+                if (string.IsNullOrWhiteSpace(rawDummyConn))
+                {
+                    result.IsAllowed = false;
+                    result.RejectionReason = $"Missing server-side TrialDatabases configuration for key '{normalizedKey}'.";
+                    return result;
+                }
+
+                string? primaryCrmConn = _configuration.GetConnectionString("DefaultConnection");
+                if (!string.IsNullOrWhiteSpace(primaryCrmConn) &&
+                    string.Equals(rawDummyConn.Trim(), primaryCrmConn.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    result.IsAllowed = false;
+                    result.RejectionReason = "Security block: trial database cannot point to the primary CRM database.";
+                    return result;
+                }
+
+                resolvedDummyConn = rawDummyConn.Trim();
+                try
+                {
+                    var builder = new SqlConnectionStringBuilder(resolvedDummyConn);
+                    if (!resolvedDummyConn.Contains("MultipleActiveResultSets", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.MultipleActiveResultSets = true;
+                    }
+                    if (!resolvedDummyConn.Contains("TrustServerCertificate", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.TrustServerCertificate = true;
+                    }
+                    resolvedDummyConn = builder.ConnectionString;
+                }
+                catch
+                {
+                    // Keep trimmed connection string if custom keywords prevent parsing.
+                }
+            }
+
+            result.DeploymentType = "Trial";
+            result.TechConfigIsActive = "Y";
+            result.ConnectionString = resolvedDummyConn;
+            result.IsAllowed = true;
+            return result;
+        }
+
+        private static async Task<TenantResolutionDto> ResolvePaidTechnicalConfigAsync(
+            SqlConnection conn,
+            TenantResolutionDto result,
+            string normalizedProduct,
+            string? expectedDeploymentType,
+            CancellationToken cancellationToken)
+        {
 
             const string techSql = @"
                 SELECT TOP 1
