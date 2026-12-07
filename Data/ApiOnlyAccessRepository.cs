@@ -12,10 +12,12 @@ namespace PROWESS_CRM.Data
         Task<ProwessApiMasterDto> CreateApiAsync(SaveProwessApiRequest request, int userId, CancellationToken cancellationToken = default);
         Task<ProwessApiMasterDto?> UpdateApiAsync(int apiMasterId, SaveProwessApiRequest request, int userId, CancellationToken cancellationToken = default);
         Task<bool> DeleteApiAsync(int apiMasterId, int userId, CancellationToken cancellationToken = default);
-        Task<IEnumerable<client_master_dto>> get_client_master(CancellationToken cancellationToken = default);
+        Task<IEnumerable<client_master_dto>> get_client_master(string? productCode = null, CancellationToken cancellationToken = default);
         Task<IEnumerable<api_customer_mapping_dto>> get_customer_mappings(int? clientId = null, CancellationToken cancellationToken = default);
         Task<bool> save_customer_mappings(int clientId, string? clientName, IEnumerable<api_customer_mapping_dto> mappings, int userId, Func<Task<(bool Success, string Error)>>? onBeforeCommitAsync = null, CancellationToken cancellationToken = default);
-        Task<string?> get_client_hrms_link(int clientId, CancellationToken cancellationToken = default);
+        //Task<string?> get_client_hrms_link(int clientId, CancellationToken cancellationToken = default);
+        Task<string?> get_client_api_url(int clientId, string? productCode = null, CancellationToken cancellationToken = default);
+
         Task<bool> LogRollbackAsync(int? clientId, string? clientName, string operationType, string reason, string? errorDetails = null, string? payload = null, int? userId = null, CancellationToken cancellationToken = default);
         Task<IEnumerable<ProwessRollbackLogDto>> GetRollbackLogsAsync(int? clientId = null, int limit = 100, CancellationToken cancellationToken = default);
         Task<Dictionary<int, string>> GetClientNameMapAsync(CancellationToken cancellationToken = default);
@@ -496,19 +498,114 @@ namespace PROWESS_CRM.Data
             };
         }
 
-        public async Task<IEnumerable<client_master_dto>> get_client_master(CancellationToken cancellationToken = default)
+        //public async Task<IEnumerable<client_master_dto>> get_client_master(CancellationToken cancellationToken = default)
+        //{
+        //    var list = new List<client_master_dto>();
+        //    const string sql = @"
+        //        SELECT 
+        //            Client_Id,
+        //            Client_Name,
+        //            HRMS_Admin_Link,
+        //            HRMS_API_Link,
+        //            ISNULL(HRMS_Admin_Access, 'N') AS HRMS_Admin_Access,
+        //            ISNULL(HRMS_API_Access, 'N') AS HRMS_API_Access,
+        //            ISNULL(Is_Active, 'Y') AS Is_Active
+        //        FROM dbo.Client_Master
+        //        ORDER BY Client_Name ASC;";
+
+        //    using var connection = await _connectionFactory.CreateConnectionAsync(cancellationToken);
+        //    using (var command = new SqlCommand(sql, connection))
+        //    {
+        //        using var reader = await command.ExecuteReaderAsync(cancellationToken);
+
+        //        int idOrd = reader.GetOrdinal("Client_Id");
+        //        int nameOrd = reader.GetOrdinal("Client_Name");
+        //        int adminLinkOrd = reader.GetOrdinal("HRMS_Admin_Link");
+        //        int apiLinkOrd = reader.GetOrdinal("HRMS_API_Link");
+        //        int adminAccessOrd = reader.GetOrdinal("HRMS_Admin_Access");
+        //        int apiAccessOrd = reader.GetOrdinal("HRMS_API_Access");
+        //        int activeOrd = reader.GetOrdinal("Is_Active");
+
+        //        while (await reader.ReadAsync(cancellationToken))
+        //        {
+        //            string adminAccessStr = reader.IsDBNull(adminAccessOrd) ? "N" : Convert.ToString(reader.GetValue(adminAccessOrd))?.Trim() ?? "N";
+        //            string apiAccessStr = reader.IsDBNull(apiAccessOrd) ? "N" : Convert.ToString(reader.GetValue(apiAccessOrd))?.Trim() ?? "N";
+        //            string activeStr = reader.IsDBNull(activeOrd) ? "Y" : Convert.ToString(reader.GetValue(activeOrd))?.Trim() ?? "Y";
+
+        //            list.Add(new client_master_dto
+        //            {
+        //                client_id = reader.IsDBNull(idOrd) ? 0 : Convert.ToInt32(reader.GetValue(idOrd)),
+        //                client_name = reader.IsDBNull(nameOrd) ? string.Empty : Convert.ToString(reader.GetValue(nameOrd))?.Trim() ?? string.Empty,
+        //                hrms_admin_link = reader.IsDBNull(adminLinkOrd) ? null : Convert.ToString(reader.GetValue(adminLinkOrd))?.Trim(),
+        //                hrms_api_link = reader.IsDBNull(apiLinkOrd) ? null : Convert.ToString(reader.GetValue(apiLinkOrd))?.Trim(),
+        //                hrms_admin_access = string.IsNullOrEmpty(adminAccessStr) ? 'N' : char.ToUpperInvariant(adminAccessStr[0]),
+        //                hrms_api_access = string.IsNullOrEmpty(apiAccessStr) ? 'N' : char.ToUpperInvariant(apiAccessStr[0]),
+        //                is_active = string.IsNullOrEmpty(activeStr) ? 'Y' : char.ToUpperInvariant(activeStr[0])
+        //            });
+        //        }
+        //    }
+
+        //    // Fetch module rights from Prowess_Client_Modules (fallback to Client_Modules)
+        //    const string modSql = @"
+        //        IF OBJECT_ID(N'dbo.Prowess_Client_Modules', N'U') IS NOT NULL
+        //            SELECT Client_Id, Module_Id FROM dbo.Prowess_Client_Modules WITH (NOLOCK);
+        //        ELSE IF OBJECT_ID(N'dbo.Client_Modules', N'U') IS NOT NULL
+        //            SELECT Client_Id, Module_Id FROM dbo.Client_Modules WITH (NOLOCK);";
+
+        //    var modulesByClient = new Dictionary<int, List<int>>();
+        //    try
+        //    {
+        //        using var modCmd = new SqlCommand(modSql, connection);
+        //        modCmd.CommandTimeout = 15;
+        //        using var modReader = await modCmd.ExecuteReaderAsync(cancellationToken);
+        //        while (await modReader.ReadAsync(cancellationToken))
+        //        {
+        //            int cid = Convert.ToInt32(modReader[0]);
+        //            int mid = Convert.ToInt32(modReader[1]);
+        //            if (!modulesByClient.TryGetValue(cid, out var mList))
+        //            {
+        //                mList = new List<int>();
+        //                modulesByClient[cid] = mList;
+        //            }
+        //            if (!mList.Contains(mid))
+        //            {
+        //                mList.Add(mid);
+        //            }
+        //        }
+        //    }
+        //    catch (Exception ex)
+        //    {
+        //        Console.WriteLine($"[get_client_master] Module fetch warning: {ex.Message}");
+        //    }
+
+        //    foreach (var client in list)
+        //    {
+        //        if (modulesByClient.TryGetValue(client.client_id, out var mods))
+        //        {
+        //            client.module_ids = mods;
+        //        }
+        //    }
+
+        //    return list;
+        //}
+
+
+        public async Task<IEnumerable<client_master_dto>> get_client_master(string? productCode = null, CancellationToken cancellationToken = default)
         {
+            string? requestedProduct = string.IsNullOrWhiteSpace(productCode)
+                ? null
+                : productCode.Trim().ToUpperInvariant();
+
             var list = new List<client_master_dto>();
             const string sql = @"
                 SELECT 
                     Client_Id,
                     Client_Name,
                     HRMS_Admin_Link,
-                    HRMS_API_Link,
                     ISNULL(HRMS_Admin_Access, 'N') AS HRMS_Admin_Access,
                     ISNULL(HRMS_API_Access, 'N') AS HRMS_API_Access,
                     ISNULL(Is_Active, 'Y') AS Is_Active
-                FROM dbo.Client_Master
+                FROM dbo.Client_Master WITH (NOLOCK)
                 ORDER BY Client_Name ASC;";
 
             using var connection = await _connectionFactory.CreateConnectionAsync(cancellationToken);
@@ -519,7 +616,6 @@ namespace PROWESS_CRM.Data
                 int idOrd = reader.GetOrdinal("Client_Id");
                 int nameOrd = reader.GetOrdinal("Client_Name");
                 int adminLinkOrd = reader.GetOrdinal("HRMS_Admin_Link");
-                int apiLinkOrd = reader.GetOrdinal("HRMS_API_Link");
                 int adminAccessOrd = reader.GetOrdinal("HRMS_Admin_Access");
                 int apiAccessOrd = reader.GetOrdinal("HRMS_API_Access");
                 int activeOrd = reader.GetOrdinal("Is_Active");
@@ -535,11 +631,122 @@ namespace PROWESS_CRM.Data
                         client_id = reader.IsDBNull(idOrd) ? 0 : Convert.ToInt32(reader.GetValue(idOrd)),
                         client_name = reader.IsDBNull(nameOrd) ? string.Empty : Convert.ToString(reader.GetValue(nameOrd))?.Trim() ?? string.Empty,
                         hrms_admin_link = reader.IsDBNull(adminLinkOrd) ? null : Convert.ToString(reader.GetValue(adminLinkOrd))?.Trim(),
-                        hrms_api_link = reader.IsDBNull(apiLinkOrd) ? null : Convert.ToString(reader.GetValue(apiLinkOrd))?.Trim(),
+                        product_code = requestedProduct,
                         hrms_admin_access = string.IsNullOrEmpty(adminAccessStr) ? 'N' : char.ToUpperInvariant(adminAccessStr[0]),
                         hrms_api_access = string.IsNullOrEmpty(apiAccessStr) ? 'N' : char.ToUpperInvariant(apiAccessStr[0]),
                         is_active = string.IsNullOrEmpty(activeStr) ? 'Y' : char.ToUpperInvariant(activeStr[0])
                     });
+                }
+            }
+
+            // Load per-product Api_Url and active Product_Codes from dbo.Client_Technical_Config
+            var apiUrlsByClient = new Dictionary<int, Dictionary<string, string?>>();
+            var productsByClient = new Dictionary<int, HashSet<string>>();
+            const string techSql = @"
+                IF OBJECT_ID(N'dbo.Client_Technical_Config', N'U') IS NOT NULL
+                BEGIN
+                    SELECT
+                        Client_Id,
+                        UPPER(LTRIM(RTRIM(ISNULL(Product_Code, '')))) AS Product_Code,
+                        LTRIM(RTRIM(Api_Url)) AS Api_Url,
+                        UPPER(LTRIM(RTRIM(ISNULL(Is_Active, 'Y')))) AS Is_Active
+                    FROM dbo.Client_Technical_Config WITH (NOLOCK)
+                    ORDER BY Client_Id ASC,
+                             CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(Is_Active, 'N')))) = 'Y' THEN 0 ELSE 1 END,
+                             Config_Id DESC;
+                END";
+
+            try
+            {
+                using var techCmd = new SqlCommand(techSql, connection);
+                techCmd.CommandTimeout = 15;
+                using var techReader = await techCmd.ExecuteReaderAsync(cancellationToken);
+                while (await techReader.ReadAsync(cancellationToken))
+                {
+                    int cid = Convert.ToInt32(techReader["Client_Id"]);
+                    string pCode = Convert.ToString(techReader["Product_Code"])?.Trim().ToUpperInvariant() ?? string.Empty;
+                    if (string.IsNullOrEmpty(pCode)) continue;
+
+                    string? apiUrl = techReader["Api_Url"] == DBNull.Value ? null : Convert.ToString(techReader["Api_Url"])?.Trim();
+                    if (string.IsNullOrWhiteSpace(apiUrl)) apiUrl = null;
+                    string isActive = Convert.ToString(techReader["Is_Active"])?.Trim().ToUpperInvariant() ?? "Y";
+
+                    if (!apiUrlsByClient.TryGetValue(cid, out var urlMap))
+                    {
+                        urlMap = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+                        apiUrlsByClient[cid] = urlMap;
+                    }
+                    if (!urlMap.ContainsKey(pCode) && apiUrl != null)
+                    {
+                        urlMap[pCode] = apiUrl;
+                    }
+
+                    if (isActive == "Y")
+                    {
+                        if (!productsByClient.TryGetValue(cid, out var pSet))
+                        {
+                            pSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            productsByClient[cid] = pSet;
+                        }
+                        pSet.Add(pCode);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[get_client_master] Technical config fetch warning: {ex.Message}");
+            }
+
+            // Include active subscribed products from dbo.Client_Subscription
+            const string subSql = @"
+                IF OBJECT_ID(N'dbo.Client_Subscription', N'U') IS NOT NULL
+                BEGIN
+                    SELECT
+                        Client_Id,
+                        UPPER(LTRIM(RTRIM(ISNULL(Product_Code, '')))) AS Product_Code
+                    FROM dbo.Client_Subscription WITH (NOLOCK)
+                    WHERE UPPER(LTRIM(RTRIM(ISNULL(Is_Active, 'Y')))) = 'Y';
+                END";
+
+            try
+            {
+                using var subCmd = new SqlCommand(subSql, connection);
+                subCmd.CommandTimeout = 15;
+                using var subReader = await subCmd.ExecuteReaderAsync(cancellationToken);
+                while (await subReader.ReadAsync(cancellationToken))
+                {
+                    int cid = Convert.ToInt32(subReader["Client_Id"]);
+                    string pCode = Convert.ToString(subReader["Product_Code"])?.Trim().ToUpperInvariant() ?? string.Empty;
+                    if (string.IsNullOrEmpty(pCode)) continue;
+
+                    if (!productsByClient.TryGetValue(cid, out var pSet))
+                    {
+                        pSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        productsByClient[cid] = pSet;
+                    }
+                    pSet.Add(pCode);
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[get_client_master] Subscription fetch warning: {ex.Message}");
+            }
+
+            foreach (var client in list)
+            {
+                if (apiUrlsByClient.TryGetValue(client.client_id, out var urlMap))
+                {
+                    client.api_urls_by_product = urlMap;
+                    if (!string.IsNullOrEmpty(requestedProduct) && urlMap.TryGetValue(requestedProduct, out var matchedUrl))
+                    {
+                        client.api_url = matchedUrl;
+                        client.hrms_api_link = matchedUrl;
+                    }
+                }
+
+                if (productsByClient.TryGetValue(client.client_id, out var pSet))
+                {
+                    client.product_codes = pSet.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
                 }
             }
 
@@ -587,23 +794,56 @@ namespace PROWESS_CRM.Data
             return list;
         }
 
-        public async Task<string?> get_client_hrms_link(int clientId, CancellationToken cancellationToken = default)
+        public async Task<string?> get_client_api_url(int clientId, string? productCode = null, CancellationToken cancellationToken = default)
         {
-            const string sql = "SELECT TOP 1 HRMS_API_Link FROM dbo.Client_Master WITH (NOLOCK) WHERE Client_Id = @ClientId;";
+            if (string.IsNullOrWhiteSpace(productCode))
+            {
+                return null;
+            }
+
+            string normalizedProduct = productCode.Trim().ToUpperInvariant();
+            const string sql = @"
+                SELECT TOP 1 LTRIM(RTRIM(Api_Url))
+                FROM dbo.Client_Technical_Config WITH (NOLOCK)
+                WHERE Client_Id = @ClientId
+                  AND UPPER(LTRIM(RTRIM(ISNULL(Product_Code, '')))) = @ProductCode
+                  AND NULLIF(LTRIM(RTRIM(Api_Url)), '') IS NOT NULL
+                ORDER BY CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(Is_Active, 'N')))) = 'Y' THEN 0 ELSE 1 END,
+                         Config_Id DESC;";
             try
             {
                 using var connection = await _connectionFactory.CreateConnectionAsync(cancellationToken);
                 using var command = new SqlCommand(sql, connection);
                 command.CommandTimeout = 15;
                 command.Parameters.AddWithValue("@ClientId", clientId);
+                command.Parameters.AddWithValue("@ProductCode", normalizedProduct);
                 var result = await command.ExecuteScalarAsync(cancellationToken);
-                return result == null || result == DBNull.Value ? null : Convert.ToString(result)?.Trim();
+                string? url = result == null || result == DBNull.Value ? null : Convert.ToString(result)?.Trim();
+                return string.IsNullOrWhiteSpace(url) ? null : url;
             }
             catch
             {
                 return null;
             }
         }
+
+        //public async Task<string?> get_client_hrms_link(int clientId, CancellationToken cancellationToken = default)
+        //{
+        //    const string sql = "SELECT TOP 1 HRMS_API_Link FROM dbo.Client_Master WITH (NOLOCK) WHERE Client_Id = @ClientId;";
+        //    try
+        //    {
+        //        using var connection = await _connectionFactory.CreateConnectionAsync(cancellationToken);
+        //        using var command = new SqlCommand(sql, connection);
+        //        command.CommandTimeout = 15;
+        //        command.Parameters.AddWithValue("@ClientId", clientId);
+        //        var result = await command.ExecuteScalarAsync(cancellationToken);
+        //        return result == null || result == DBNull.Value ? null : Convert.ToString(result)?.Trim();
+        //    }
+        //    catch
+        //    {
+        //        return null;
+        //    }
+        //}
 
         public async Task<IEnumerable<api_customer_mapping_dto>> get_customer_mappings(int? clientId = null, CancellationToken cancellationToken = default)
         {

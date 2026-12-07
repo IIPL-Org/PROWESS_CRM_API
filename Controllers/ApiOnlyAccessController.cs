@@ -204,14 +204,33 @@ namespace PROWESS_CRM.Controllers
             return int.TryParse(idClaim, out int uid) && uid > 0 ? uid : 1;
         }
 
-        [HttpGet("get_client_master")]
+        //[HttpGet("get_client_master")]
+        //[ProducesResponseType(typeof(ApiResponse<IEnumerable<client_master_dto>>), StatusCodes.Status200OK)]
+        //public async Task<ActionResult<ApiResponse<IEnumerable<client_master_dto>>>> get_client_master(
+        //    CancellationToken cancellationToken = default)
+        //{
+        //    try
+        //    {
+        //        var list = await _apiOnlyAccessService.get_client_master(cancellationToken);
+        //        return Ok(ApiResponse<IEnumerable<client_master_dto>>.SuccessResponse(list));
+        //    }
+        //    catch (Exception ex)
+        //    {
+        //        return StatusCode(500, ApiResponse<IEnumerable<client_master_dto>>.FailureResponse(
+        //            "An error occurred while fetching clients from Client_Master.",
+        //            new List<string> { ex.Message }));
+        //    }
+        //}
+
+         [HttpGet("get_client_master")]
         [ProducesResponseType(typeof(ApiResponse<IEnumerable<client_master_dto>>), StatusCodes.Status200OK)]
         public async Task<ActionResult<ApiResponse<IEnumerable<client_master_dto>>>> get_client_master(
+            [FromQuery] string? productCode = null,
             CancellationToken cancellationToken = default)
         {
             try
             {
-                var list = await _apiOnlyAccessService.get_client_master(cancellationToken);
+                var list = await _apiOnlyAccessService.get_client_master(productCode, cancellationToken);
                 return Ok(ApiResponse<IEnumerable<client_master_dto>>.SuccessResponse(list));
             }
             catch (Exception ex)
@@ -261,11 +280,12 @@ namespace PROWESS_CRM.Controllers
 
                 int userId = GetCurrentUserId();
                 bool saved = await _apiOnlyAccessService.save_customer_mappings(
-                    request.client_id,
-                    request.client_name,
-                    request.mappings,
-                    userId,
-                    cancellationToken);
+                   request.client_id,
+                   request.client_name,
+                   request.mappings,
+                   userId,
+                   request.product_code,
+                   cancellationToken);
 
                 return Ok(ApiResponse<bool>.SuccessResponse(saved, "Customer API mappings saved successfully."));
             }

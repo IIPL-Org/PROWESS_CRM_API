@@ -87,12 +87,28 @@ namespace PROWESS_CRM.Models
         public int? ModifiedBy { get; set; }
     }
 
+    //public class client_master_dto
+    //{
+    //    public int client_id { get; set; }
+    //    public string client_name { get; set; } = string.Empty;
+    //    public string? hrms_admin_link { get; set; }
+    //    public string? hrms_api_link { get; set; }
+    //    public char hrms_admin_access { get; set; } = 'N';
+    //    public char hrms_api_access { get; set; } = 'N';
+    //    public char is_active { get; set; } = 'Y';
+    //    public List<int> module_ids { get; set; } = new();
+    //}
+
     public class client_master_dto
     {
         public int client_id { get; set; }
         public string client_name { get; set; } = string.Empty;
         public string? hrms_admin_link { get; set; }
         public string? hrms_api_link { get; set; }
+        public string? api_url { get; set; }
+        public string? product_code { get; set; }
+        public Dictionary<string, string?> api_urls_by_product { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<string> product_codes { get; set; } = new();
         public char hrms_admin_access { get; set; } = 'N';
         public char hrms_api_access { get; set; } = 'N';
         public char is_active { get; set; } = 'Y';
@@ -128,6 +144,7 @@ namespace PROWESS_CRM.Models
     {
         public int client_id { get; set; }
         public string? client_name { get; set; }
+        public string? product_code { get; set; }
         public List<api_customer_mapping_dto> mappings { get; set; } = new();
     }
 
