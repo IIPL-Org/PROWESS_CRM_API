@@ -2616,8 +2616,7 @@ namespace PROWESS_CRM.Services
 
                 bool isTrialEntitlement =
                     string.Equals(subType, "Trial", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(subStatus, "Trial", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(subStatus, "Pending Approval", StringComparison.OrdinalIgnoreCase);
+                    string.Equals(subStatus, "Trial", StringComparison.OrdinalIgnoreCase);
 
                 if (isTrialEntitlement)
                 {
@@ -2858,7 +2857,7 @@ namespace PROWESS_CRM.Services
             return result;
         }
 
-        private static async Task<TenantResolutionDto> ResolvePaidTechnicalConfigAsync(
+        private async Task<TenantResolutionDto> ResolvePaidTechnicalConfigAsync(
             SqlConnection conn,
             TenantResolutionDto result,
             string normalizedProduct,

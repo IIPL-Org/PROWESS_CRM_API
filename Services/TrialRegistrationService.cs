@@ -108,21 +108,23 @@ namespace PROWESS_CRM.Services
                 WHERE p.Is_Active = 1
                 ORDER BY p.Sort_Order ASC, p.Product_Name ASC;";
 
-            using var cmd = new SqlCommand(sql, conn);
-            using var rdr = await cmd.ExecuteReaderAsync(cancellationToken);
-            while (await rdr.ReadAsync(cancellationToken))
+            using (var cmd = new SqlCommand(sql, conn))
+            using (var rdr = await cmd.ExecuteReaderAsync(cancellationToken))
             {
-                string code = rdr["Product_Code"]?.ToString()?.Trim() ?? string.Empty;
-                result.Add(new TrialProductOptionDto
+                while (await rdr.ReadAsync(cancellationToken))
                 {
-                    ProductId = Convert.ToInt32(rdr["Product_Id"]),
-                    ProductCode = code,
-                    ProductName = rdr["Product_Name"]?.ToString()?.Trim() ?? string.Empty,
-                    Description = rdr["Description"] as string,
-                    IconName = rdr["Icon_Name"]?.ToString() ?? "MdLayers",
-                    ThemeColor = rdr["Theme_Color"]?.ToString() ?? "#2563eb",
-                    HasActiveTrialDatabase = Convert.ToInt32(rdr["Has_Active_Trial_Db"]) == 1
-                });
+                    string code = rdr["Product_Code"]?.ToString()?.Trim() ?? string.Empty;
+                    result.Add(new TrialProductOptionDto
+                    {
+                        ProductId = Convert.ToInt32(rdr["Product_Id"]),
+                        ProductCode = code,
+                        ProductName = rdr["Product_Name"]?.ToString()?.Trim() ?? string.Empty,
+                        Description = rdr["Description"] as string,
+                        IconName = rdr["Icon_Name"]?.ToString() ?? "MdLayers",
+                        ThemeColor = rdr["Theme_Color"]?.ToString() ?? "#2563eb",
+                        HasActiveTrialDatabase = Convert.ToInt32(rdr["Has_Active_Trial_Db"]) == 1
+                    });
+                }
             }
 
             // Load HRMS modules from dbo.Module_Master
