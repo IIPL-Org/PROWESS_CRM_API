@@ -14,6 +14,24 @@ namespace PROWESS_CRM.Data
     {
         private readonly IDbConnectionFactory _connectionFactory;
 
+        private static readonly Dictionary<string, string[]> RoleAliases = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["HR"] = new[] { "HR", "HR Specialist" },
+            ["HR Specialist"] = new[] { "HR Specialist", "HR" },
+            ["Admin"] = new[] { "Admin", "Administrator" },
+            ["Administrator"] = new[] { "Administrator", "Admin" }
+        };
+
+        private static readonly Dictionary<string, string[]> ProductAliases = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ADMIN"] = new[] { "ADMIN", "CRM" },
+            ["CRM"] = new[] { "CRM", "ADMIN" },
+            ["ERP"] = new[] { "ERP", "PAYROLL" },
+            ["PAYROLL"] = new[] { "PAYROLL", "ERP" },
+            ["TICKET"] = new[] { "TICKET", "ESPORTAL" },
+            ["ESPORTAL"] = new[] { "ESPORTAL", "TICKET" }
+        };
+
         public MenuRepository(IDbConnectionFactory connectionFactory)
         {
             _connectionFactory = connectionFactory;
@@ -21,50 +39,23 @@ namespace PROWESS_CRM.Data
 
         public async Task<IEnumerable<MenuMaster>> GetMenusByRoleAsync(string roleName, string? productCode = null)
         {
-            var menus = new List<MenuMaster>();
+            var menus = await FetchActiveMenusAsync();
 
-            using var conn = await _connectionFactory.CreateConnectionAsync();
-            using var cmd = conn.CreateCommand();
-
-            cmd.CommandText = @"
-                SELECT 
-                    MenuId,
-                    MenuLabel AS Title,
-                    MenuPath AS Route,
-                    MenuIcon AS IconName,
-                    ParentMenuId AS ParentId,
-                    SortOrder,
-                    AllowedRoles AS Roles,
-                    IsActive,
-                    'Main' AS Category,
-                    Product_Code,
-                    Is_Common
-                FROM dbo.MenuMaster
-                WHERE IsActive = 1
-                  AND (@RoleName IS NULL OR AllowedRoles IS NULL OR AllowedRoles LIKE '%' + @RoleName + '%')
-                  AND (@ProductCode IS NULL OR Is_Common = 1 OR Product_Code IS NULL OR Product_Code = @ProductCode)
-                ORDER BY SortOrder ASC;";
-
-            var paramRole = cmd.CreateParameter();
-            paramRole.ParameterName = "@RoleName";
-            paramRole.Value = string.IsNullOrWhiteSpace(roleName) ? (object)DBNull.Value : roleName.Trim();
-            cmd.Parameters.Add(paramRole);
-
-            var paramProd = cmd.CreateParameter();
-            paramProd.ParameterName = "@ProductCode";
-            paramProd.Value = string.IsNullOrWhiteSpace(productCode) ? (object)DBNull.Value : productCode.Trim();
-            cmd.Parameters.Add(paramProd);
-
-            using var reader = await cmd.ExecuteReaderAsync();
-            while (await reader.ReadAsync())
-            {
-                menus.Add(MapMenuFromReader(reader));
-            }
-
-            return menus;
+            return menus
+                .Where(m => MatchesRole(m.Roles, roleName) && MatchesProduct(m, productCode))
+                .ToList();
         }
 
         public async Task<IEnumerable<MenuMaster>> GetAllMenusAsync(string? productCode = null)
+        {
+            var menus = await FetchActiveMenusAsync();
+
+            return menus
+                .Where(m => MatchesProduct(m, productCode))
+                .ToList();
+        }
+
+        private async Task<List<MenuMaster>> FetchActiveMenusAsync()
         {
             var menus = new List<MenuMaster>();
 
@@ -94,12 +85,42 @@ namespace PROWESS_CRM.Data
                 menus.Add(MapMenuFromReader(reader));
             }
 
-            if (!string.IsNullOrWhiteSpace(productCode))
+            return menus;
+        }
+
+        private static bool MatchesRole(string? allowedRoles, string? roleName)
+        {
+            if (string.IsNullOrWhiteSpace(roleName) || string.IsNullOrWhiteSpace(allowedRoles))
             {
-                menus = menus.Where(m => m.IsCommon || string.IsNullOrEmpty(m.ProductCode) || string.Equals(m.ProductCode, productCode, StringComparison.OrdinalIgnoreCase)).ToList();
+                return true;
             }
 
-            return menus;
+            var normalizedRole = roleName.Trim();
+            var candidates = RoleAliases.TryGetValue(normalizedRole, out var aliases)
+                ? aliases
+                : new[] { normalizedRole };
+
+            var roleTokens = allowedRoles
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+            return roleTokens.Any(token =>
+                candidates.Any(candidate => string.Equals(token, candidate, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        private static bool MatchesProduct(MenuMaster menu, string? productCode)
+        {
+            if (string.IsNullOrWhiteSpace(productCode) || menu.IsCommon || string.IsNullOrWhiteSpace(menu.ProductCode))
+            {
+                return true;
+            }
+
+            var normalizedProduct = productCode.Trim();
+            var candidates = ProductAliases.TryGetValue(normalizedProduct, out var aliases)
+                ? aliases
+                : new[] { normalizedProduct };
+
+            var menuProduct = menu.ProductCode.Trim();
+            return candidates.Any(candidate => string.Equals(menuProduct, candidate, StringComparison.OrdinalIgnoreCase));
         }
 
         private static MenuMaster MapMenuFromReader(IDataRecord reader)
