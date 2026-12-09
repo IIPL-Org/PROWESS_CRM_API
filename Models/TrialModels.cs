@@ -181,6 +181,21 @@ namespace PROWESS_CRM.Models
         public string Message { get; set; } = string.Empty;
     }
 
+    public class GstinVerificationResponseDto
+    {
+        public bool IsValid { get; set; }
+        public string Gstin { get; set; } = string.Empty;
+        public string? LegalName { get; set; }
+        public string? TradeName { get; set; }
+        public string? TaxpayerStatus { get; set; }
+        public string? Address { get; set; }
+        public string? State { get; set; }
+        public string? City { get; set; }
+        public string? PinCode { get; set; }
+        public string? PanNo { get; set; }
+        public string Message { get; set; } = string.Empty;
+    }
+
     public class PublicTrialItemResultDto
     {
         public int TrialId { get; set; }

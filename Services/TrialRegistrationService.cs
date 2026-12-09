@@ -16,6 +16,7 @@ namespace PROWESS_CRM.Services
         Task<IEnumerable<TrialProductOptionDto>> GetTrialProductsAsync(CancellationToken cancellationToken = default);
         Task<SendTrialOtpResponseDto> SendVerificationOtpAsync(SendTrialOtpRequestDto dto, CancellationToken cancellationToken = default);
         Task<VerifyTrialOtpResponseDto> VerifyOtpAsync(VerifyTrialOtpRequestDto dto, CancellationToken cancellationToken = default);
+        Task<GstinVerificationResponseDto> VerifyGstinAsync(string gstin, CancellationToken cancellationToken = default);
         Task<PublicTrialRegistrationResponseDto> SubmitPublicTrialAsync(PublicTrialRegistrationRequestDto dto, CancellationToken cancellationToken = default);
         Task<PublicTrialStatusDto?> CheckTrialStatusAsync(string trialCode, CancellationToken cancellationToken = default);
 
@@ -400,6 +401,202 @@ namespace PROWESS_CRM.Services
             {
                 throw new InvalidOperationException($"{targetType} verification is invalid or does not match the entered {targetType.ToLowerInvariant()}.");
             }
+        }
+
+        // =========================================================================
+        // 1c. PUBLIC: GSTIN Verification (dbo.Einvoice_Credentials -> CharteredInfo)
+        // =========================================================================
+        public async Task<GstinVerificationResponseDto> VerifyGstinAsync(
+            string gstin,
+            CancellationToken cancellationToken = default)
+        {
+            string normalized = (gstin ?? string.Empty).Trim().ToUpperInvariant();
+            if (!System.Text.RegularExpressions.Regex.IsMatch(normalized, @"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$"))
+            {
+                return new GstinVerificationResponseDto
+                {
+                    IsValid = false,
+                    Gstin = normalized,
+                    Message = "Invalid GSTIN format. Must be 15 characters (e.g. 27AABCA4821K1Z6)."
+                };
+            }
+
+            string? searchUrl = null;
+            string? aspId = null;
+            string? aspPassword = null;
+            string? aspGstin = null;
+
+            using (var conn = await _connectionFactory.CreateConnectionAsync(cancellationToken))
+            {
+                const string credSql = @"
+                    IF OBJECT_ID('dbo.Einvoice_Credentials', 'U') IS NOT NULL
+                    BEGIN
+                        SELECT TOP 1 search_taxpayer_url, Asp_id, Asp_password, GSTN
+                        FROM dbo.Einvoice_Credentials WITH (NOLOCK)
+                        WHERE UPPER(ISNULL(Active, 'N')) = 'Y'
+                          AND search_taxpayer_url IS NOT NULL
+                        ORDER BY CASE WHEN search_taxpayer_url LIKE '%SearchGstin=%' THEN 0 ELSE 1 END, Crede_ID ASC;
+                    END";
+                using var cmd = new SqlCommand(credSql, conn);
+                using var rdr = await cmd.ExecuteReaderAsync(cancellationToken);
+                if (await rdr.ReadAsync(cancellationToken))
+                {
+                    searchUrl = rdr["search_taxpayer_url"]?.ToString()?.Trim();
+                    aspId = rdr["Asp_id"]?.ToString()?.Trim();
+                    aspPassword = rdr["Asp_password"]?.ToString()?.Trim();
+                    aspGstin = rdr["GSTN"]?.ToString()?.Trim();
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(searchUrl) || string.IsNullOrWhiteSpace(aspId) || string.IsNullOrWhiteSpace(aspPassword))
+            {
+                throw new InvalidOperationException("GSTIN verification credentials are not configured in dbo.Einvoice_Credentials.");
+            }
+
+            string targetUrl;
+            if (searchUrl.EndsWith("=", StringComparison.Ordinal))
+            {
+                targetUrl = searchUrl + Uri.EscapeDataString(normalized);
+            }
+            else if (searchUrl.Contains("SearchGstin=", StringComparison.OrdinalIgnoreCase))
+            {
+                targetUrl = searchUrl + Uri.EscapeDataString(normalized);
+            }
+            else
+            {
+                string sep = searchUrl.EndsWith("?", StringComparison.Ordinal) || searchUrl.EndsWith("&", StringComparison.Ordinal) ? "" : (searchUrl.Contains('?') ? "&" : "?");
+                string gParam = string.IsNullOrWhiteSpace(aspGstin) ? "11AAAAA2222Q1Z2" : aspGstin;
+                targetUrl = $"{searchUrl}{sep}Action=TP&Gstin={Uri.EscapeDataString(gParam)}&SearchGstin={Uri.EscapeDataString(normalized)}";
+            }
+
+            try
+            {
+                var http = _httpClientFactory.CreateClient();
+                http.Timeout = TimeSpan.FromSeconds(30);
+                using var req = new HttpRequestMessage(HttpMethod.Get, targetUrl);
+                req.Headers.TryAddWithoutValidation("aspid", aspId);
+                req.Headers.TryAddWithoutValidation("password", aspPassword);
+
+                using var resp = await http.SendAsync(req, cancellationToken);
+                string raw = await resp.Content.ReadAsStringAsync(cancellationToken);
+
+                if (!resp.IsSuccessStatusCode)
+                {
+                    _logger.LogWarning("GSTIN API returned HTTP {Status} for {Gstin}: {Body}", (int)resp.StatusCode, normalized, raw);
+                    return new GstinVerificationResponseDto
+                    {
+                        IsValid = false,
+                        Gstin = normalized,
+                        Message = $"GSTIN lookup failed (HTTP {(int)resp.StatusCode})."
+                    };
+                }
+
+                return ParseGstinApiResponse(normalized, raw);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error verifying GSTIN {Gstin}", normalized);
+                return new GstinVerificationResponseDto
+                {
+                    IsValid = false,
+                    Gstin = normalized,
+                    Message = $"Unable to verify GSTIN right now: {ex.Message}"
+                };
+            }
+        }
+
+        private static GstinVerificationResponseDto ParseGstinApiResponse(string gstin, string rawJson)
+        {
+            var dto = new GstinVerificationResponseDto
+            {
+                Gstin = gstin,
+                PanNo = gstin.Length >= 12 ? gstin.Substring(2, 10) : null
+            };
+
+            try
+            {
+                using var doc = JsonDocument.Parse(rawJson);
+                var root = doc.RootElement;
+
+                // Unwrap common envelope keys (data / result) if present
+                JsonElement payload = root;
+                if (root.TryGetProperty("data", out var dataEl) && dataEl.ValueKind == JsonValueKind.Object)
+                    payload = dataEl;
+                else if (root.TryGetProperty("Data", out var dataEl2) && dataEl2.ValueKind == JsonValueKind.Object)
+                    payload = dataEl2;
+                else if (root.TryGetProperty("result", out var resEl) && resEl.ValueKind == JsonValueKind.Object)
+                    payload = resEl;
+
+                string? statusCd = GetJsonString(root, "status_cd") ?? GetJsonString(root, "Status") ?? GetJsonString(payload, "status_cd");
+                string? errMsg = GetJsonString(root, "error") ?? GetJsonString(root, "ErrorMessage") ?? GetJsonString(root, "message");
+                if (root.TryGetProperty("error", out var errObj) && errObj.ValueKind == JsonValueKind.Object)
+                {
+                    errMsg = GetJsonString(errObj, "message") ?? GetJsonString(errObj, "error_cd") ?? errMsg;
+                }
+
+                string? legalName = GetJsonString(payload, "lgnm") ?? GetJsonString(payload, "legalName");
+                string? tradeName = GetJsonString(payload, "tradeNam") ?? GetJsonString(payload, "tradeName");
+                string? sts = GetJsonString(payload, "sts") ?? GetJsonString(payload, "status");
+
+                dto.LegalName = legalName;
+                dto.TradeName = tradeName;
+                dto.TaxpayerStatus = sts;
+
+                if (payload.TryGetProperty("pradr", out var pradr) && pradr.ValueKind == JsonValueKind.Object &&
+                    pradr.TryGetProperty("addr", out var addr) && addr.ValueKind == JsonValueKind.Object)
+                {
+                    var parts = new[]
+                    {
+                        GetJsonString(addr, "bno"),
+                        GetJsonString(addr, "flno"),
+                        GetJsonString(addr, "bnm"),
+                        GetJsonString(addr, "st"),
+                        GetJsonString(addr, "loc")
+                    }.Where(s => !string.IsNullOrWhiteSpace(s));
+                    dto.Address = string.Join(", ", parts);
+                    dto.City = GetJsonString(addr, "dst") ?? GetJsonString(addr, "loc");
+                    dto.State = GetJsonString(addr, "stcd");
+                    dto.PinCode = GetJsonString(addr, "pncd");
+                }
+
+                bool hasName = !string.IsNullOrWhiteSpace(legalName) || !string.IsNullOrWhiteSpace(tradeName);
+                bool statusOk = string.IsNullOrWhiteSpace(statusCd) || statusCd == "1" || statusCd.Equals("true", StringComparison.OrdinalIgnoreCase);
+
+                if (hasName && statusOk)
+                {
+                    bool isActiveTaxpayer = string.IsNullOrWhiteSpace(sts) || sts.Equals("Active", StringComparison.OrdinalIgnoreCase);
+                    dto.IsValid = isActiveTaxpayer;
+                    dto.Message = isActiveTaxpayer
+                        ? $"GSTIN verified ({sts ?? "Active"})."
+                        : $"GSTIN found, but taxpayer status is '{sts}'.";
+                }
+                else
+                {
+                    dto.IsValid = false;
+                    dto.Message = !string.IsNullOrWhiteSpace(errMsg) ? errMsg : "GSTIN not found or invalid.";
+                }
+            }
+            catch
+            {
+                dto.IsValid = false;
+                dto.Message = "Received invalid response from GSTIN verification service.";
+            }
+
+            return dto;
+        }
+
+        private static string? GetJsonString(JsonElement el, string prop)
+        {
+            if (el.ValueKind != JsonValueKind.Object) return null;
+            if (!el.TryGetProperty(prop, out var val)) return null;
+            return val.ValueKind switch
+            {
+                JsonValueKind.String => val.GetString(),
+                JsonValueKind.Number => val.ToString(),
+                JsonValueKind.True => "true",
+                JsonValueKind.False => "false",
+                _ => null
+            };
         }
 
         // =========================================================================
@@ -1807,6 +2004,22 @@ namespace PROWESS_CRM.Services
                     resCmd.Parameters.AddWithValue("@MdfPath", mdfPath);
                     resCmd.Parameters.AddWithValue("@LdfPath", ldfPath);
                     await resCmd.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                // Ensure the configured SQL login is mapped (fixes orphaned user after .bak restore)
+                if (!string.IsNullOrWhiteSpace(masterBuilder.UserID))
+                {
+                    string safeLogin = masterBuilder.UserID.Trim().Replace("]", "]]");
+                    string fixUserSql = $@"
+                        USE [{targetDbName}];
+                        IF USER_ID(@LoginName) IS NULL
+                            CREATE USER [{safeLogin}] FOR LOGIN [{safeLogin}];
+                        ELSE
+                            ALTER USER [{safeLogin}] WITH LOGIN = [{safeLogin}];
+                        ALTER ROLE [db_owner] ADD MEMBER [{safeLogin}];";
+                    using var uCmd = new SqlCommand(fixUserSql, srvConn);
+                    uCmd.Parameters.AddWithValue("@LoginName", masterBuilder.UserID.Trim());
+                    await uCmd.ExecuteNonQueryAsync(cancellationToken);
                 }
 
                 _logger.LogInformation("Provisioned dedicated trial DB '{DbName}' from '{BakPath}'", targetDbName, bakPath);

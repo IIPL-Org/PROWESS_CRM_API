@@ -85,6 +85,30 @@ namespace PROWESS_CRM.Controllers
         }
 
         /// <summary>
+        /// Public: Verifies a GSTIN against the GST Taxpayer Search API using dbo.Einvoice_Credentials.
+        /// </summary>
+        [HttpGet("VerifyGstin")]
+        [EnableRateLimiting("TrialSubmitPolicy")]
+        [ProducesResponseType(typeof(ApiResponse<GstinVerificationResponseDto>), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ApiResponse<GstinVerificationResponseDto>), StatusCodes.Status400BadRequest)]
+        public async Task<IActionResult> VerifyGstin([FromQuery] string gstin, CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(gstin))
+            {
+                return BadRequest(ApiResponse<GstinVerificationResponseDto>.FailureResponse("GSTIN is required."));
+            }
+            try
+            {
+                var res = await _trialService.VerifyGstinAsync(gstin, cancellationToken);
+                return Ok(ApiResponse<GstinVerificationResponseDto>.SuccessResponse(res, res.Message));
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(ApiResponse<GstinVerificationResponseDto>.FailureResponse(ex.Message));
+            }
+        }
+
+        /// <summary>
         /// Public: Submits a customer self-service trial application.
         /// Atomically creates CRM Client_Master (Status='Trial'), Contacts, Subscriptions, and Client_Trial_Details.
         /// </summary>

@@ -642,6 +642,11 @@ namespace PROWESS_CRM.Models
         public string? ApiUrl { get; set; }
         public bool IsAllowed { get; set; }
         public string? RejectionReason { get; set; }
+        public bool IsTrial { get; set; }
+        public int? MaxUsers { get; set; }
+        public int? MaxBranches { get; set; }
+        public int? MaxEmployees { get; set; }
+        public DateTime? TrialEndDate { get; set; }
     }
 
 }

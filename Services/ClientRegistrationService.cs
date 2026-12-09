@@ -2613,6 +2613,8 @@ namespace PROWESS_CRM.Services
 
                 string subType = subInfo.Value.SubscriptionType;
                 string subStatus = subInfo.Value.SubscriptionStatus;
+                result.MaxUsers = subInfo.Value.LicensedUsers;
+                result.MaxBranches = subInfo.Value.BranchLimit;
 
                 bool isTrialEntitlement =
                     string.Equals(subType, "Trial", StringComparison.OrdinalIgnoreCase) ||
@@ -2646,7 +2648,7 @@ namespace PROWESS_CRM.Services
             return await ResolvePaidTechnicalConfigAsync(conn, result, normalizedProduct, expectedDeploymentType, cancellationToken);
         }
 
-        private static async Task<(string SubscriptionType, string SubscriptionStatus, string IsActive)?> GetProductSubscriptionAsync(
+        private static async Task<(string SubscriptionType, string SubscriptionStatus, string IsActive, int? LicensedUsers, int? BranchLimit)?> GetProductSubscriptionAsync(
             SqlConnection conn,
             int clientId,
             string normalizedProduct,
@@ -2656,7 +2658,9 @@ namespace PROWESS_CRM.Services
                 SELECT TOP 1
                     ISNULL(Subscription_Type, '') AS Subscription_Type,
                     ISNULL(Subscription_Status, '') AS Subscription_Status,
-                    ISNULL(Is_Active, 'N') AS Is_Active
+                    ISNULL(Is_Active, 'N') AS Is_Active,
+                    Licensed_Users,
+                    Branch_Limit
                 FROM dbo.Client_Subscription WITH (NOLOCK)
                 WHERE Client_Id = @ClientId
                   AND UPPER(LTRIM(RTRIM(ISNULL(Product_Code, '')))) = @ProductCode
@@ -2675,7 +2679,9 @@ namespace PROWESS_CRM.Services
             return (
                 rdr["Subscription_Type"]?.ToString()?.Trim() ?? string.Empty,
                 rdr["Subscription_Status"]?.ToString()?.Trim() ?? string.Empty,
-                NormalizeYN(rdr["Is_Active"]?.ToString(), "N")
+                NormalizeYN(rdr["Is_Active"]?.ToString(), "N"),
+                rdr["Licensed_Users"] == DBNull.Value ? null : Convert.ToInt32(rdr["Licensed_Users"]),
+                rdr["Branch_Limit"] == DBNull.Value ? null : Convert.ToInt32(rdr["Branch_Limit"])
             );
         }
 
@@ -2703,7 +2709,10 @@ namespace PROWESS_CRM.Services
                         ISNULL(t.Trial_Status, '') AS Trial_Status,
                         t.Trial_End_Date,
                         t.Trial_Database_Key,
-                        t.Trial_Database_Name
+                        t.Trial_Database_Name,
+                        t.Expected_Users,
+                        t.Expected_Branches,
+                        t.Expected_Employees
                     FROM dbo.Client_Trial_Details t WITH (NOLOCK)
                     INNER JOIN dbo.Product_Master p WITH (NOLOCK) ON p.Product_Id = t.Product_Id
                     WHERE t.Client_Id = @ClientId
@@ -2716,6 +2725,9 @@ namespace PROWESS_CRM.Services
             DateTime? trialEndDate = null;
             string? trialDbKey = null;
             string? trialDbName = null;
+            int? expectedUsers = null;
+            int? expectedBranches = null;
+            int? expectedEmployees = null;
             bool trialFound = false;
 
             using (var cmd = new SqlCommand(trialSql, conn))
@@ -2732,6 +2744,9 @@ namespace PROWESS_CRM.Services
                     trialEndDate = rdr["Trial_End_Date"] == DBNull.Value ? null : Convert.ToDateTime(rdr["Trial_End_Date"]);
                     trialDbKey = rdr["Trial_Database_Key"] as string;
                     trialDbName = rdr["Trial_Database_Name"] as string;
+                    expectedUsers = rdr["Expected_Users"] == DBNull.Value ? null : Convert.ToInt32(rdr["Expected_Users"]);
+                    expectedBranches = rdr["Expected_Branches"] == DBNull.Value ? null : Convert.ToInt32(rdr["Expected_Branches"]);
+                    expectedEmployees = rdr["Expected_Employees"] == DBNull.Value ? null : Convert.ToInt32(rdr["Expected_Employees"]);
                 }
             }
 
@@ -2850,10 +2865,23 @@ namespace PROWESS_CRM.Services
                 }
             }
 
-            result.DeploymentType = "Trial";
+            string? encryptedConnStr = EncryptTechField(resolvedDummyConn);
+            if (string.IsNullOrWhiteSpace(encryptedConnStr))
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Failed to encrypt trial database connection string for '{result.CustomerCode}' ({normalizedProduct}).";
+                return result;
+            }
+
+            result.DeploymentType = "Cloud";
             result.TechConfigIsActive = "Y";
-            result.ConnectionString = resolvedDummyConn;
+            result.ConnectionString = encryptedConnStr;
             result.IsAllowed = true;
+            result.IsTrial = true;
+            result.MaxUsers = expectedUsers ?? result.MaxUsers;
+            result.MaxBranches = expectedBranches ?? result.MaxBranches;
+            result.MaxEmployees = expectedEmployees;
+            result.TrialEndDate = trialEndDate;
             return result;
         }
 
