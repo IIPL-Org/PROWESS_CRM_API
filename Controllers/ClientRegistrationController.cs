@@ -376,6 +376,62 @@ namespace PROWESS_CRM.Controllers
             return Ok(ApiResponse<TenantResolutionDto>.SuccessResponse(tenant));
         }
 
+        /// <summary>
+        /// Resolves Client_Id from a biometric device serial number or MAC address.
+        /// Protected by X-CRM-Sync-Key header.
+        /// </summary>
+        [HttpGet("ResolveBiometricDevice")]
+        [ProducesResponseType(typeof(ApiResponse<ResolveBiometricDeviceResponseDto>), StatusCodes.Status200OK)]
+        public async Task<IActionResult> ResolveBiometricDevice(
+            [FromQuery] string? deviceSerial = null,
+            [FromQuery] string? macAddress = null,
+            [FromQuery] string productCode = "HRMS",
+            CancellationToken cancellationToken = default)
+        {
+            var keyError = ValidateInternalRegistryKey();
+            if (keyError != null) return keyError;
+
+            if (string.IsNullOrWhiteSpace(deviceSerial) && string.IsNullOrWhiteSpace(macAddress))
+            {
+                return BadRequest(ApiResponse<ResolveBiometricDeviceResponseDto>.FailureResponse("deviceSerial or macAddress is required."));
+            }
+
+            var match = await _registrationService.ResolveBiometricDeviceAsync(
+                deviceSerial,
+                macAddress,
+                productCode,
+                cancellationToken);
+
+            if (match == null)
+            {
+                return NotFound(ApiResponse<ResolveBiometricDeviceResponseDto>.FailureResponse("Biometric device is not registered."));
+            }
+
+            return Ok(ApiResponse<ResolveBiometricDeviceResponseDto>.SuccessResponse(match));
+        }
+
+        /// <summary>
+        /// Registers or updates biometric device serials/MACs for a client.
+        /// Protected by X-CRM-Sync-Key header.
+        /// </summary>
+        [HttpPost("SyncBiometricDevices")]
+        [ProducesResponseType(typeof(ApiResponse<SyncBiometricDevicesResponseDto>), StatusCodes.Status200OK)]
+        public async Task<IActionResult> SyncBiometricDevices(
+            [FromBody] SyncBiometricDevicesRequestDto dto,
+            CancellationToken cancellationToken = default)
+        {
+            var keyError = ValidateInternalRegistryKey();
+            if (keyError != null) return keyError;
+
+            if (dto == null || dto.ClientId <= 0)
+            {
+                return BadRequest(ApiResponse<SyncBiometricDevicesResponseDto>.FailureResponse("Valid clientId is required."));
+            }
+
+            var result = await _registrationService.SyncBiometricDevicesAsync(dto, cancellationToken);
+            return Ok(ApiResponse<SyncBiometricDevicesResponseDto>.SuccessResponse(result));
+        }
+
         private IActionResult? ValidateInternalRegistryKey()
         {
             string? configuredKey = _configuration["TenantRegistry:ApiKey"];

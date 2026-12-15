@@ -215,3 +215,99 @@ BEGIN
     PRINT 'Created table [dbo].[Trial_Verification_Otp].';
 END
 GO
+
+-- -------------------------------------------------------------------------------------
+-- 6. Create [dbo].[Subscription_Plan_Pricing] for configurable subscription plan prices
+-- -------------------------------------------------------------------------------------
+IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[Subscription_Plan_Pricing]') AND type IN (N'U'))
+BEGIN
+    CREATE TABLE [dbo].[Subscription_Plan_Pricing] (
+        [Pricing_Id]      INT IDENTITY(1,1) NOT NULL,
+        [Product_Code]    NVARCHAR(30) NOT NULL,
+        [Plan_Code]       NVARCHAR(50) NOT NULL,
+        [Plan_Name]       NVARCHAR(100) NOT NULL,
+        [Amount]          DECIMAL(18,2) NOT NULL,
+        [Currency]        NVARCHAR(10) NOT NULL CONSTRAINT [DF_PlanPricing_Currency] DEFAULT ('INR'),
+        [Duration_Months] INT NOT NULL,
+        [Is_Active]       CHAR(1) NOT NULL CONSTRAINT [DF_PlanPricing_IsActive] DEFAULT ('Y'),
+        [Updated_By]      INT NULL,
+        [Updated_Date]    DATETIME NOT NULL CONSTRAINT [DF_PlanPricing_Updated] DEFAULT (GETDATE()),
+        CONSTRAINT [PK_Subscription_Plan_Pricing] PRIMARY KEY CLUSTERED ([Pricing_Id] ASC)
+    );
+
+    CREATE UNIQUE NONCLUSTERED INDEX [UX_Subscription_Plan_Pricing]
+        ON [dbo].[Subscription_Plan_Pricing] ([Product_Code], [Plan_Code]);
+
+    INSERT INTO [dbo].[Subscription_Plan_Pricing] ([Product_Code], [Plan_Code], [Plan_Name], [Amount], [Currency], [Duration_Months], [Is_Active])
+    VALUES
+        ('HRMS', 'Monthly', 'HRMS Monthly Plan', 2999.00, 'INR', 1, 'Y'),
+        ('HRMS', 'Annual', 'HRMS Annual Plan', 29990.00, 'INR', 12, 'Y'),
+        ('HRMS', 'Multi-Year', 'HRMS Multi-Year (3 Yr)', 79990.00, 'INR', 36, 'Y'),
+        ('HRMS', 'Perpetual + AMC', 'HRMS Perpetual + AMC', 149990.00, 'INR', 120, 'Y'),
+        ('ERP', 'Monthly', 'ERP Monthly Plan', 4999.00, 'INR', 1, 'Y'),
+        ('ERP', 'Annual', 'ERP Annual Plan', 49990.00, 'INR', 12, 'Y'),
+        ('ERP', 'Multi-Year', 'ERP Multi-Year (3 Yr)', 129990.00, 'INR', 36, 'Y'),
+        ('ERP', 'Perpetual + AMC', 'ERP Perpetual + AMC', 249990.00, 'INR', 120, 'Y');
+
+    PRINT 'Created and seeded table [dbo].[Subscription_Plan_Pricing].';
+END
+GO
+
+-- -------------------------------------------------------------------------------------
+-- 7. Create [dbo].[Client_Subscription_Payment] for self-service checkout & webhooks
+-- -------------------------------------------------------------------------------------
+IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[Client_Subscription_Payment]') AND type IN (N'U'))
+BEGIN
+    CREATE TABLE [dbo].[Client_Subscription_Payment] (
+        [Payment_Id]         INT IDENTITY(1,1) NOT NULL,
+        [Client_Id]          INT NOT NULL,
+        [Customer_Code]      NVARCHAR(50) NOT NULL,
+        [Product_Code]       NVARCHAR(30) NOT NULL,
+        [Plan_Code]          NVARCHAR(50) NOT NULL,
+        [Amount]             DECIMAL(18,2) NOT NULL,
+        [Currency]           NVARCHAR(10) NOT NULL CONSTRAINT [DF_ClientSubPay_Currency] DEFAULT ('INR'),
+        [Order_Ref]          NVARCHAR(100) NOT NULL,
+        [Gateway_Order_Id]   NVARCHAR(150) NULL,
+        [Gateway_Payment_Id] NVARCHAR(150) NULL,
+        [Payment_Status]     NVARCHAR(30) NOT NULL CONSTRAINT [DF_ClientSubPay_Status] DEFAULT ('PENDING'),
+        [Checkout_Url]       NVARCHAR(1000) NULL,
+        [Return_Url]         NVARCHAR(1000) NULL,
+        [Webhook_Payload]    NVARCHAR(MAX) NULL,
+        [Paid_Date]          DATETIME NULL,
+        [Created_Date]       DATETIME NOT NULL CONSTRAINT [DF_ClientSubPay_Created] DEFAULT (GETDATE()),
+        [Updated_Date]       DATETIME NULL,
+        CONSTRAINT [PK_Client_Subscription_Payment] PRIMARY KEY CLUSTERED ([Payment_Id] ASC)
+    );
+
+    CREATE UNIQUE NONCLUSTERED INDEX [UX_Client_Subscription_Payment_OrderRef]
+        ON [dbo].[Client_Subscription_Payment] ([Order_Ref]);
+
+    PRINT 'Created table [dbo].[Client_Subscription_Payment].';
+END
+GO
+
+-- -------------------------------------------------------------------------------------
+-- 8. Create [dbo].[Client_Biometric_Devices] for multi-tenant biometric routing
+-- -------------------------------------------------------------------------------------
+IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[Client_Biometric_Devices]') AND type IN (N'U'))
+BEGIN
+    CREATE TABLE [dbo].[Client_Biometric_Devices] (
+        [Mapping_Id]        INT IDENTITY(1,1) NOT NULL,
+        [Client_Id]         INT NOT NULL,
+        [Customer_Code]     VARCHAR(50) NULL,
+        [Product_Code]      VARCHAR(20) NOT NULL CONSTRAINT [DF_ClientBioDev_Product] DEFAULT ('HRMS'),
+        [Device_Serial]     NVARCHAR(200) NOT NULL,
+        [Normalized_Serial] NVARCHAR(200) NOT NULL,
+        [Is_Active]         CHAR(1) NOT NULL CONSTRAINT [DF_ClientBioDev_IsActive] DEFAULT ('Y'),
+        [Created_Date]      DATETIME NOT NULL CONSTRAINT [DF_ClientBioDev_Created] DEFAULT (GETDATE()),
+        [Modified_Date]     DATETIME NULL,
+        CONSTRAINT [PK_Client_Biometric_Devices] PRIMARY KEY CLUSTERED ([Mapping_Id] ASC)
+    );
+
+    CREATE UNIQUE NONCLUSTERED INDEX [UX_Client_Biometric_Devices_ActiveSerial]
+        ON [dbo].[Client_Biometric_Devices] ([Product_Code], [Normalized_Serial])
+        WHERE [Is_Active] = 'Y';
+
+    PRINT 'Created table [dbo].[Client_Biometric_Devices].';
+END
+GO

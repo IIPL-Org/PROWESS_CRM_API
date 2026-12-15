@@ -118,6 +118,7 @@ builder.Services.AddScoped<IProwessModuleService, ProwessModuleService>();
 builder.Services.AddScoped<IApiOnlyAccessService, ApiOnlyAccessService>();
 builder.Services.AddScoped<IClientRegistrationService, ClientRegistrationService>();
 builder.Services.AddScoped<ITrialRegistrationService, TrialRegistrationService>();
+builder.Services.AddScoped<ISubscriptionPaymentService, SubscriptionPaymentService>();
 
 builder.Services.AddRateLimiter(options =>
 {

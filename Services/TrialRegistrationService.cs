@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using PROWESS_CRM.Data;
+using PROWESS_CRM.Helpers;
 using PROWESS_CRM.Models;
 
 namespace PROWESS_CRM.Services
@@ -1474,7 +1475,79 @@ namespace PROWESS_CRM.Services
             }
 
             var detail = await GetTrialByIdAsync(dto.TrialId, cancellationToken);
+
+            // Push assigned HRMS modules to the cloud HRMS instance after activation
+            if (string.Equals(productCode, "HRMS", StringComparison.OrdinalIgnoreCase))
+            {
+                await PushHrmsModulesOnActivationAsync(conn, clientId, cancellationToken);
+            }
+
             return detail!;
+        }
+
+        private async Task PushHrmsModulesOnActivationAsync(
+            SqlConnection conn,
+            int clientId,
+            CancellationToken cancellationToken)
+        {
+            string? hrmsCloudUrl = _configuration["HrmsCloudApiUrl"] ?? _configuration["TrialProvisioning:HrmsCloudApiUrl"];
+            if (string.IsNullOrWhiteSpace(hrmsCloudUrl)) return;
+
+            try
+            {
+                var modules = new List<object>();
+                const string sql = @"
+                    IF OBJECT_ID('dbo.Client_Modules', 'U') IS NOT NULL
+                       AND OBJECT_ID('dbo.Module_Master', 'U') IS NOT NULL
+                    BEGIN
+                        SELECT m.Module_Id, m.Module_Name, m.Short_Name, m.Description
+                        FROM dbo.Client_Modules cm WITH (NOLOCK)
+                        INNER JOIN dbo.Module_Master m WITH (NOLOCK) ON m.Module_Id = cm.Module_Id
+                        WHERE cm.Client_Id = @ClientId
+                          AND UPPER(ISNULL(m.Is_Active, 'Y')) = 'Y'
+                        ORDER BY m.Module_Id ASC;
+                    END";
+                using (var cmd = new SqlCommand(sql, conn))
+                {
+                    cmd.Parameters.AddWithValue("@ClientId", clientId);
+                    using var rdr = await cmd.ExecuteReaderAsync(cancellationToken);
+                    while (await rdr.ReadAsync(cancellationToken))
+                    {
+                        modules.Add(new
+                        {
+                            ModuleId = Convert.ToInt32(rdr["Module_Id"]),
+                            ModuleName = rdr["Module_Name"]?.ToString() ?? string.Empty,
+                            ShortName = rdr["Short_Name"]?.ToString() ?? string.Empty,
+                            Description = rdr["Description"] as string
+                        });
+                    }
+                }
+
+                if (modules.Count == 0) return;
+
+                string syncUrl = $"{hrmsCloudUrl.TrimEnd('/')}/api/CrmSync/sync-client-modules?clientId={clientId}";
+                var http = _httpClientFactory.CreateClient();
+                using var req = new HttpRequestMessage(HttpMethod.Post, syncUrl)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(modules), Encoding.UTF8, "application/json")
+                };
+                string? syncKey = _configuration["TenantRegistry:ApiKey"];
+                if (!string.IsNullOrWhiteSpace(syncKey))
+                {
+                    req.Headers.TryAddWithoutValidation("X-CRM-Sync-Key", syncKey.Trim());
+                }
+
+                var resp = await http.SendAsync(req, cancellationToken);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    string err = await resp.Content.ReadAsStringAsync(cancellationToken);
+                    _logger.LogWarning("HRMS module sync failed for ClientId={ClientId}: {Status} {Error}", clientId, (int)resp.StatusCode, err);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Exception pushing HRMS modules on trial activation for ClientId={ClientId}", clientId);
+            }
         }
 
         public async Task<bool> SuspendOrReactivateTrialAsync(TrialActionRequestDto dto, bool suspend, CancellationToken cancellationToken = default)
@@ -1572,7 +1645,18 @@ namespace PROWESS_CRM.Services
 
                 var convertedIds = new List<int>();
                 DateTime startDate = dto.ContractStartDate ?? DateTime.Today;
-                DateTime endDate = dto.ContractEndDate ?? startDate.AddYears(1).AddDays(-1);
+                string subTypeNorm = (dto.SubscriptionType ?? "Annual").Trim();
+                DateTime computedEnd = subTypeNorm.ToUpperInvariant() switch
+                {
+                    "MONTHLY" => startDate.AddMonths(1).AddDays(-1),
+                    "MULTI-YEAR" => startDate.AddYears(3).AddDays(-1),
+                    "PERPETUAL + AMC" => startDate.AddYears(99),
+                    _ => startDate.AddYears(1).AddDays(-1)
+                };
+                DateTime endDate = dto.ContractEndDate ?? computedEnd;
+                DateTime renewalDate = string.Equals(subTypeNorm, "Perpetual + AMC", StringComparison.OrdinalIgnoreCase)
+                    ? startDate.AddYears(1).AddDays(-1)
+                    : endDate;
 
                 foreach (int trialId in dto.TrialIds.Distinct())
                 {
@@ -1626,7 +1710,7 @@ namespace PROWESS_CRM.Services
                                 Licensed_Users      = COALESCE(@Users, Licensed_Users),
                                 Start_Date          = @StartDate,
                                 End_Date            = @EndDate,
-                                Renewal_Date        = @EndDate,
+                                Renewal_Date        = @RenewalDate,
                                 Subscription_Status = 'Confirmed',
                                 Modified_By         = @ActorUserId,
                                 Modified_Date       = GETDATE()
@@ -1639,6 +1723,7 @@ namespace PROWESS_CRM.Services
                         usCmd.Parameters.AddWithValue("@Users", (object?)dto.LicensedUsers ?? DBNull.Value);
                         usCmd.Parameters.AddWithValue("@StartDate", startDate);
                         usCmd.Parameters.AddWithValue("@EndDate", endDate);
+                        usCmd.Parameters.AddWithValue("@RenewalDate", renewalDate);
                         usCmd.Parameters.AddWithValue("@ActorUserId", dto.ActorUserId);
                         await usCmd.ExecuteNonQueryAsync(cancellationToken);
                     }
@@ -1850,8 +1935,32 @@ namespace PROWESS_CRM.Services
                 port = parsedPort;
             }
 
+            string? techEncryptionKey = _configuration["TechnicalConfigEncryption:Key"];
+            string? encHost = string.IsNullOrWhiteSpace(serverHost) ? null : TechnicalConfigEncryptionHelper.Encrypt(serverHost, techEncryptionKey);
+            string? encDb = string.IsNullOrWhiteSpace(builder.InitialCatalog) ? null : TechnicalConfigEncryptionHelper.Encrypt(builder.InitialCatalog, techEncryptionKey);
+            string? encUser = string.IsNullOrWhiteSpace(builder.UserID) ? null : TechnicalConfigEncryptionHelper.Encrypt(builder.UserID, techEncryptionKey);
+            string? encPass = string.IsNullOrWhiteSpace(builder.Password) ? null : TechnicalConfigEncryptionHelper.Encrypt(builder.Password, techEncryptionKey);
+            string? encConn = string.IsNullOrWhiteSpace(builder.ConnectionString) ? null : TechnicalConfigEncryptionHelper.Encrypt(builder.ConnectionString, techEncryptionKey);
+
             const string upsertSql = @"
-                IF NOT EXISTS (SELECT 1 FROM dbo.Client_Technical_Config WHERE Client_Id = @ClientId AND Product_Code = @ProductCode)
+                IF EXISTS (SELECT 1 FROM dbo.Client_Technical_Config WHERE Client_Id = @ClientId AND Product_Code = @ProductCode)
+                BEGIN
+                    UPDATE dbo.Client_Technical_Config
+                    SET Deployment_Type   = 'Cloud',
+                        SQL_Version       = COALESCE(SQL_Version, 'SQL Server 2022'),
+                        Server_Host       = @ServerHost,
+                        Port              = @Port,
+                        Database_Name     = @DatabaseName,
+                        DB_User           = @DbUser,
+                        DB_Password       = @DbPassword,
+                        Connection_String = @ConnectionString,
+                        Is_Active         = 'Y',
+                        Technical_Remarks = @Remarks,
+                        Modified_By       = @ActorUserId,
+                        Modified_Date     = GETDATE()
+                    WHERE Client_Id = @ClientId AND Product_Code = @ProductCode;
+                END
+                ELSE
                 BEGIN
                     INSERT INTO dbo.Client_Technical_Config (
                         Client_Id, Product_Code, Deployment_Type, SQL_Version,
@@ -1868,12 +1977,12 @@ namespace PROWESS_CRM.Services
             using var cmd = new SqlCommand(upsertSql, conn, tx);
             cmd.Parameters.AddWithValue("@ClientId", clientId);
             cmd.Parameters.AddWithValue("@ProductCode", productCode);
-            cmd.Parameters.AddWithValue("@ServerHost", string.IsNullOrWhiteSpace(serverHost) ? DBNull.Value : serverHost);
+            cmd.Parameters.AddWithValue("@ServerHost", (object?)encHost ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@Port", port);
-            cmd.Parameters.AddWithValue("@DatabaseName", string.IsNullOrWhiteSpace(builder.InitialCatalog) ? DBNull.Value : builder.InitialCatalog);
-            cmd.Parameters.AddWithValue("@DbUser", string.IsNullOrWhiteSpace(builder.UserID) ? DBNull.Value : builder.UserID);
-            cmd.Parameters.AddWithValue("@DbPassword", string.IsNullOrWhiteSpace(builder.Password) ? DBNull.Value : builder.Password);
-            cmd.Parameters.AddWithValue("@ConnectionString", builder.ConnectionString);
+            cmd.Parameters.AddWithValue("@DatabaseName", (object?)encDb ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@DbUser", (object?)encUser ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@DbPassword", (object?)encPass ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@ConnectionString", (object?)encConn ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@Remarks", "Auto-migrated from Trial database on Paid conversion.");
             cmd.Parameters.AddWithValue("@ActorUserId", actorUserId);
             await cmd.ExecuteNonQueryAsync(cancellationToken);

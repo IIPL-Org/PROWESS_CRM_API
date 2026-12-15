@@ -32,6 +32,14 @@ namespace PROWESS_CRM.Services
             string productCode = "ERP",
             string? expectedDeploymentType = null,
             CancellationToken cancellationToken = default);
+        Task<ResolveBiometricDeviceResponseDto?> ResolveBiometricDeviceAsync(
+            string? deviceSerial,
+            string? macAddress,
+            string productCode = "HRMS",
+            CancellationToken cancellationToken = default);
+        Task<SyncBiometricDevicesResponseDto> SyncBiometricDevicesAsync(
+            SyncBiometricDevicesRequestDto dto,
+            CancellationToken cancellationToken = default);
     }
 
     public class ClientRegistrationService : IClientRegistrationService
@@ -2634,6 +2642,31 @@ namespace PROWESS_CRM.Services
                     return result;
                 }
 
+                // Check paid subscription expiry (skip for Perpetual + AMC)
+                if (!string.Equals(subType, "Perpetual + AMC", StringComparison.OrdinalIgnoreCase) &&
+                    subInfo.Value.EndDate.HasValue &&
+                    subInfo.Value.EndDate.Value.Date < DateTime.Today)
+                {
+                    if (string.Equals(subStatus, "Confirmed", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(subStatus, "Active", StringComparison.OrdinalIgnoreCase))
+                    {
+                        const string expireSubSql = @"
+                            UPDATE dbo.Client_Subscription
+                            SET Subscription_Status = 'Expired', Modified_Date = GETDATE()
+                            WHERE Client_Id = @ClientId
+                              AND UPPER(LTRIM(RTRIM(ISNULL(Product_Code, '')))) = @ProductCode
+                              AND Subscription_Status IN ('Confirmed', 'Active');";
+                        using var esCmd = new SqlCommand(expireSubSql, conn);
+                        esCmd.Parameters.AddWithValue("@ClientId", result.ClientId);
+                        esCmd.Parameters.AddWithValue("@ProductCode", normalizedProduct);
+                        await esCmd.ExecuteNonQueryAsync(cancellationToken);
+                    }
+
+                    result.IsAllowed = false;
+                    result.RejectionReason = $"Subscription for product '{normalizedProduct}' has expired on {subInfo.Value.EndDate.Value:dd-MMM-yyyy}.";
+                    return result;
+                }
+
                 // Active paid subscription -> resolve via Client_Technical_Config
                 return await ResolvePaidTechnicalConfigAsync(conn, result, normalizedProduct, expectedDeploymentType, cancellationToken);
             }
@@ -2648,7 +2681,7 @@ namespace PROWESS_CRM.Services
             return await ResolvePaidTechnicalConfigAsync(conn, result, normalizedProduct, expectedDeploymentType, cancellationToken);
         }
 
-        private static async Task<(string SubscriptionType, string SubscriptionStatus, string IsActive, int? LicensedUsers, int? BranchLimit)?> GetProductSubscriptionAsync(
+        private static async Task<(string SubscriptionType, string SubscriptionStatus, string IsActive, int? LicensedUsers, int? BranchLimit, DateTime? EndDate)?> GetProductSubscriptionAsync(
             SqlConnection conn,
             int clientId,
             string normalizedProduct,
@@ -2660,7 +2693,8 @@ namespace PROWESS_CRM.Services
                     ISNULL(Subscription_Status, '') AS Subscription_Status,
                     ISNULL(Is_Active, 'N') AS Is_Active,
                     Licensed_Users,
-                    Branch_Limit
+                    Branch_Limit,
+                    End_Date
                 FROM dbo.Client_Subscription WITH (NOLOCK)
                 WHERE Client_Id = @ClientId
                   AND UPPER(LTRIM(RTRIM(ISNULL(Product_Code, '')))) = @ProductCode
@@ -2681,7 +2715,8 @@ namespace PROWESS_CRM.Services
                 rdr["Subscription_Status"]?.ToString()?.Trim() ?? string.Empty,
                 NormalizeYN(rdr["Is_Active"]?.ToString(), "N"),
                 rdr["Licensed_Users"] == DBNull.Value ? null : Convert.ToInt32(rdr["Licensed_Users"]),
-                rdr["Branch_Limit"] == DBNull.Value ? null : Convert.ToInt32(rdr["Branch_Limit"])
+                rdr["Branch_Limit"] == DBNull.Value ? null : Convert.ToInt32(rdr["Branch_Limit"]),
+                rdr["End_Date"] == DBNull.Value ? null : Convert.ToDateTime(rdr["End_Date"])
             );
         }
 
@@ -2785,6 +2820,8 @@ namespace PROWESS_CRM.Services
                 }
 
                 result.IsAllowed = false;
+                result.IsTrial = true;
+                result.TrialEndDate = trialEndDate;
                 result.RejectionReason = $"Trial for product '{normalizedProduct}' has expired.";
                 return result;
             }
@@ -3041,6 +3078,218 @@ namespace PROWESS_CRM.Services
             result.ConnectionString = encryptedConnStr;
             result.IsAllowed = true;
             return result;
+        }
+
+        public async Task<ResolveBiometricDeviceResponseDto?> ResolveBiometricDeviceAsync(
+            string? deviceSerial,
+            string? macAddress,
+            string productCode = "HRMS",
+            CancellationToken cancellationToken = default)
+        {
+            string normSerial = NormalizeBiometricSerial(deviceSerial);
+            string normMac = NormalizeBiometricSerial(macAddress);
+            if (string.IsNullOrEmpty(normSerial) && string.IsNullOrEmpty(normMac))
+            {
+                return null;
+            }
+
+            string normalizedProduct = string.IsNullOrWhiteSpace(productCode)
+                ? "HRMS"
+                : productCode.Trim().ToUpperInvariant();
+
+            string lookupA = !string.IsNullOrEmpty(normSerial) ? normSerial : normMac;
+            string lookupB = !string.IsNullOrEmpty(normMac) ? normMac : normSerial;
+
+            using var conn = (SqlConnection)await _connectionFactory.CreateConnectionAsync(cancellationToken);
+            await EnsureBiometricDevicesTableAsync(conn, cancellationToken);
+
+            const string sql = @"
+                SELECT TOP 1
+                    Client_Id,
+                    Customer_Code,
+                    Product_Code,
+                    Device_Serial
+                FROM dbo.Client_Biometric_Devices
+                WHERE Is_Active = 'Y'
+                  AND UPPER(LTRIM(RTRIM(Product_Code))) = @ProductCode
+                  AND Normalized_Serial IN (@NormSerial, @NormMac);";
+
+            using var cmd = new SqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("@ProductCode", normalizedProduct);
+            cmd.Parameters.AddWithValue("@NormSerial", lookupA);
+            cmd.Parameters.AddWithValue("@NormMac", lookupB);
+
+            using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                return null;
+            }
+
+            return new ResolveBiometricDeviceResponseDto
+            {
+                ClientId = Convert.ToInt32(reader["Client_Id"]),
+                CustomerCode = reader["Customer_Code"] == DBNull.Value ? null : reader["Customer_Code"].ToString(),
+                ProductCode = reader["Product_Code"]?.ToString() ?? normalizedProduct,
+                MatchedSerial = reader["Device_Serial"]?.ToString() ?? string.Empty
+            };
+        }
+
+        public async Task<SyncBiometricDevicesResponseDto> SyncBiometricDevicesAsync(
+            SyncBiometricDevicesRequestDto dto,
+            CancellationToken cancellationToken = default)
+        {
+            string normalizedProduct = string.IsNullOrWhiteSpace(dto.ProductCode)
+                ? "HRMS"
+                : dto.ProductCode.Trim().ToUpperInvariant();
+
+            var response = new SyncBiometricDevicesResponseDto
+            {
+                ClientId = dto.ClientId,
+                ProductCode = normalizedProduct
+            };
+
+            var rawSerials = dto.DeviceSerials ?? new List<string>();
+            var uniqueSerials = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string? raw in rawSerials)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                string norm = NormalizeBiometricSerial(raw);
+                if (!string.IsNullOrEmpty(norm) && !uniqueSerials.ContainsKey(norm))
+                {
+                    uniqueSerials[norm] = raw.Trim();
+                }
+            }
+
+            if (uniqueSerials.Count == 0)
+            {
+                return response;
+            }
+
+            using var conn = (SqlConnection)await _connectionFactory.CreateConnectionAsync(cancellationToken);
+            await EnsureBiometricDevicesTableAsync(conn, cancellationToken);
+
+            string? customerCode = string.IsNullOrWhiteSpace(dto.CustomerCode)
+                ? null
+                : dto.CustomerCode.Trim().ToUpperInvariant();
+
+            foreach (var kvp in uniqueSerials)
+            {
+                string normSerial = kvp.Key;
+                string rawSerial = kvp.Value;
+
+                int? existingOwnerClientId = null;
+                int? existingMappingId = null;
+
+                const string checkSql = @"
+                    SELECT TOP 1 Mapping_Id, Client_Id
+                    FROM dbo.Client_Biometric_Devices
+                    WHERE Is_Active = 'Y'
+                      AND UPPER(LTRIM(RTRIM(Product_Code))) = @ProductCode
+                      AND Normalized_Serial = @NormalizedSerial;";
+
+                using (var checkCmd = new SqlCommand(checkSql, conn))
+                {
+                    checkCmd.Parameters.AddWithValue("@ProductCode", normalizedProduct);
+                    checkCmd.Parameters.AddWithValue("@NormalizedSerial", normSerial);
+
+                    using var r = await checkCmd.ExecuteReaderAsync(cancellationToken);
+                    if (await r.ReadAsync(cancellationToken))
+                    {
+                        existingMappingId = Convert.ToInt32(r["Mapping_Id"]);
+                        existingOwnerClientId = Convert.ToInt32(r["Client_Id"]);
+                    }
+                }
+
+                if (existingOwnerClientId.HasValue && existingOwnerClientId.Value != dto.ClientId)
+                {
+                    _logger.LogWarning(
+                        "Biometric device serial '{DeviceSerial}' (normalized '{NormalizedSerial}') for product '{ProductCode}' is already registered to Client_Id {OwnerClientId}; skipping registration for Client_Id {RequestedClientId}.",
+                        rawSerial, normSerial, normalizedProduct, existingOwnerClientId.Value, dto.ClientId);
+                    response.SkippedConflictCount++;
+                    response.ConflictingSerials.Add(rawSerial);
+                    continue;
+                }
+
+                if (existingMappingId.HasValue)
+                {
+                    const string updateSql = @"
+                        UPDATE dbo.Client_Biometric_Devices
+                        SET Device_Serial = @DeviceSerial,
+                            Customer_Code = COALESCE(@CustomerCode, Customer_Code),
+                            Modified_Date = GETDATE()
+                        WHERE Mapping_Id = @MappingId;";
+
+                    using var updCmd = new SqlCommand(updateSql, conn);
+                    updCmd.Parameters.AddWithValue("@MappingId", existingMappingId.Value);
+                    updCmd.Parameters.AddWithValue("@DeviceSerial", rawSerial);
+                    updCmd.Parameters.AddWithValue("@CustomerCode", (object?)customerCode ?? DBNull.Value);
+                    await updCmd.ExecuteNonQueryAsync(cancellationToken);
+                }
+                else
+                {
+                    const string insertSql = @"
+                        INSERT INTO dbo.Client_Biometric_Devices
+                        (
+                            Client_Id, Customer_Code, Product_Code, Device_Serial, Normalized_Serial, Is_Active, Created_Date
+                        )
+                        VALUES
+                        (
+                            @ClientId, @CustomerCode, @ProductCode, @DeviceSerial, @NormalizedSerial, 'Y', GETDATE()
+                        );";
+
+                    using var insCmd = new SqlCommand(insertSql, conn);
+                    insCmd.Parameters.AddWithValue("@ClientId", dto.ClientId);
+                    insCmd.Parameters.AddWithValue("@CustomerCode", (object?)customerCode ?? DBNull.Value);
+                    insCmd.Parameters.AddWithValue("@ProductCode", normalizedProduct);
+                    insCmd.Parameters.AddWithValue("@DeviceSerial", rawSerial);
+                    insCmd.Parameters.AddWithValue("@NormalizedSerial", normSerial);
+                    await insCmd.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                response.SyncedCount++;
+            }
+
+            return response;
+        }
+
+        private static string NormalizeBiometricSerial(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return string.Empty;
+            var chars = value.Trim().ToUpperInvariant();
+            var sb = new System.Text.StringBuilder(chars.Length);
+            foreach (char c in chars)
+            {
+                if (c != ':' && c != '-' && !char.IsWhiteSpace(c))
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static async Task EnsureBiometricDevicesTableAsync(SqlConnection conn, CancellationToken cancellationToken)
+        {
+            const string ddlSql = @"
+                IF OBJECT_ID('dbo.Client_Biometric_Devices', 'U') IS NULL
+                BEGIN
+                    CREATE TABLE dbo.Client_Biometric_Devices (
+                        Mapping_Id        INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+                        Client_Id         INT NOT NULL,
+                        Customer_Code     VARCHAR(50) NULL,
+                        Product_Code      VARCHAR(20) NOT NULL CONSTRAINT DF_ClientBioDev_Product DEFAULT 'HRMS',
+                        Device_Serial     NVARCHAR(200) NOT NULL,
+                        Normalized_Serial NVARCHAR(200) NOT NULL,
+                        Is_Active         CHAR(1) NOT NULL CONSTRAINT DF_ClientBioDev_IsActive DEFAULT 'Y',
+                        Created_Date      DATETIME NOT NULL CONSTRAINT DF_ClientBioDev_Created DEFAULT GETDATE(),
+                        Modified_Date     DATETIME NULL
+                    );
+                    CREATE UNIQUE NONCLUSTERED INDEX UX_Client_Biometric_Devices_ActiveSerial
+                        ON dbo.Client_Biometric_Devices (Product_Code, Normalized_Serial)
+                        WHERE Is_Active = 'Y';
+                END";
+
+            using var cmd = new SqlCommand(ddlSql, conn);
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
         }
     }
 }

@@ -1,4 +1,4 @@
-﻿using PROWESS_CRM.Data;
+using PROWESS_CRM.Data;
 using PROWESS_CRM.Models;
 
 namespace PROWESS_CRM.Services
@@ -11,9 +11,10 @@ namespace PROWESS_CRM.Services
         Task<UserMobileDetailResponseDto?> GetByEmpIdAsync(int empId, CancellationToken cancellationToken = default);
         Task<IEnumerable<UserMobileDetailResponseDto>> GetByClientIdAsync(int clientId, string? status = null, CancellationToken cancellationToken = default);
         Task<IEnumerable<UserMobileDetailResponseDto>> GetAllAsync(CancellationToken cancellationToken = default);
-        Task<UserValidationResponseDto> ValidateUserMobileAsync(string mobileNo, CancellationToken cancellationToken = default);
-        Task<bool> IsActiveEmpIdExistsAsync(int clientId, int empId, int? excludeUMobId = null, CancellationToken cancellationToken = default);
-        Task<bool> IsActiveMobileNumberExistsAsync(string mobileNo, int? excludeUMobId = null, CancellationToken cancellationToken = default);
+        Task<IEnumerable<ClientEmployeeConnectionDto>> GetAllWithClientAndConnectionAsync(int? clientId = null, string? productCode = null, string? status = null, CancellationToken cancellationToken = default);
+        Task<UserValidationResponseDto> ValidateUserMobileAsync(string mobileNo, string? productCode = null, CancellationToken cancellationToken = default);
+        Task<bool> IsActiveEmpIdExistsAsync(int clientId, int empId, string? productCode = null, int? excludeUMobId = null, CancellationToken cancellationToken = default);
+        Task<bool> IsActiveMobileNumberExistsAsync(string mobileNo, string? productCode = null, int? excludeUMobId = null, CancellationToken cancellationToken = default);
     }
 
     public class UserMobileDetailService : IUserMobileDetailService
@@ -32,17 +33,18 @@ namespace PROWESS_CRM.Services
                 throw new InvalidOperationException($"Client ID '{dto.ClientId}' does not exist or is inactive.");
             }
 
+            string productCode = NormalizeProductCode(dto.ProductCode);
             char isActiveChar = char.ToUpper(dto.IsActive);
             if (isActiveChar == 'Y')
             {
-                if (await _repository.IsActiveEmpIdExistsAsync(dto.ClientId, dto.EmpId, null, cancellationToken))
+                if (await _repository.IsActiveEmpIdExistsAsync(dto.ClientId, dto.EmpId, productCode, null, cancellationToken))
                 {
-                    throw new InvalidOperationException($"An active user mobile record already exists for Employee ID '{dto.EmpId}' under Client ID '{dto.ClientId}'.");
+                    throw new InvalidOperationException($"An active user mobile record already exists for Employee ID '{dto.EmpId}' under Client ID '{dto.ClientId}' ({productCode}).");
                 }
 
-                if (await _repository.IsActiveMobileNumberExistsAsync(dto.ClientMobile, null, cancellationToken))
+                if (await _repository.IsActiveMobileNumberExistsAsync(dto.ClientMobile, productCode, null, cancellationToken))
                 {
-                    throw new InvalidOperationException($"An active user record already exists for Mobile Number '{dto.ClientMobile.Trim()}'.");
+                    throw new InvalidOperationException($"An active user record already exists for Mobile Number '{dto.ClientMobile.Trim()}' ({productCode}).");
                 }
             }
 
@@ -50,6 +52,7 @@ namespace PROWESS_CRM.Services
             {
                 ClientId = dto.ClientId,
                 EmpId = dto.EmpId,
+                ProductCode = productCode,
                 ClientMobile = dto.ClientMobile.Trim(),
                 IsActive = isActiveChar,
                 CreatedBy = dto.CreatedBy,
@@ -69,6 +72,7 @@ namespace PROWESS_CRM.Services
 
         public async Task<bool> UpdateUserMobileDetailAsync(UpdateUserMobileDetailDto dto, CancellationToken cancellationToken = default)
         {
+            string productCode = NormalizeProductCode(dto.ProductCode);
             UserMobileDetail? existing = null;
             if (dto.UMobId.HasValue && dto.UMobId.Value > 0)
             {
@@ -77,7 +81,7 @@ namespace PROWESS_CRM.Services
 
             if (existing == null)
             {
-                existing = await _repository.GetByClientAndEmpIdAsync(dto.ClientId, dto.EmpId, cancellationToken);
+                existing = await _repository.GetByClientAndEmpIdAsync(dto.ClientId, dto.EmpId, productCode, cancellationToken);
             }
 
             if (existing == null)
@@ -90,23 +94,22 @@ namespace PROWESS_CRM.Services
                 throw new InvalidOperationException($"Client ID '{dto.ClientId}' does not exist or is inactive.");
             }
 
+            string targetProductCode = NormalizeProductCode(existing.ProductCode ?? productCode);
             char isActiveChar = char.ToUpper(dto.IsActive);
             if (isActiveChar == 'Y')
             {
-                if (await _repository.IsActiveEmpIdExistsAsync(dto.ClientId, dto.EmpId, existing.UMobId, cancellationToken))
+                if (await _repository.IsActiveEmpIdExistsAsync(dto.ClientId, dto.EmpId, targetProductCode, existing.UMobId, cancellationToken))
                 {
-                    throw new InvalidOperationException($"An active user mobile record already exists for Employee ID '{dto.EmpId}' under Client ID '{dto.ClientId}'.");
+                    throw new InvalidOperationException($"An active user mobile record already exists for Employee ID '{dto.EmpId}' under Client ID '{dto.ClientId}' ({targetProductCode}).");
                 }
 
-                if (await _repository.IsActiveMobileNumberExistsAsync(existing.ClientMobile, existing.UMobId, cancellationToken))
+                if (await _repository.IsActiveMobileNumberExistsAsync(existing.ClientMobile, targetProductCode, existing.UMobId, cancellationToken))
                 {
-                    throw new InvalidOperationException($"An active user record already exists for Mobile Number '{existing.ClientMobile}'.");
+                    throw new InvalidOperationException($"An active user record already exists for Mobile Number '{existing.ClientMobile}' ({targetProductCode}).");
                 }
             }
 
-            //return await _repository.UpdateStatusAsync(existing.UMobId, isActiveChar, dto.ModifiedBy, DateTime.Now, cancellationToken);
-
-            return await _repository.UpdateStatusAsync(dto.ClientId,dto.EmpId,isActiveChar,dto.ModifiedBy,DateTime.Now,cancellationToken);
+            return await _repository.UpdateStatusAsync(dto.ClientId, dto.EmpId, targetProductCode, isActiveChar, dto.ModifiedBy, DateTime.Now, cancellationToken);
 
         }
 
@@ -134,9 +137,18 @@ namespace PROWESS_CRM.Services
             return list.Select(MapToResponseDto);
         }
 
-        public async Task<UserValidationResponseDto> ValidateUserMobileAsync(string mobileNo, CancellationToken cancellationToken = default)
+        public async Task<IEnumerable<ClientEmployeeConnectionDto>> GetAllWithClientAndConnectionAsync(
+            int? clientId = null,
+            string? productCode = null,
+            string? status = null,
+            CancellationToken cancellationToken = default)
         {
-            var result = await _repository.ValidateUserMobileAsync(mobileNo.Trim(), cancellationToken);
+            return await _repository.GetAllWithClientAndConnectionAsync(clientId, productCode, status, cancellationToken);
+        }
+
+        public async Task<UserValidationResponseDto> ValidateUserMobileAsync(string mobileNo, string? productCode = null, CancellationToken cancellationToken = default)
+        {
+            var result = await _repository.ValidateUserMobileAsync(mobileNo.Trim(), productCode, cancellationToken);
             if (result != null)
             {
                 return result;
@@ -150,14 +162,19 @@ namespace PROWESS_CRM.Services
             };
         }
 
-        public async Task<bool> IsActiveEmpIdExistsAsync(int clientId, int empId, int? excludeUMobId = null, CancellationToken cancellationToken = default)
+        public async Task<bool> IsActiveEmpIdExistsAsync(int clientId, int empId, string? productCode = null, int? excludeUMobId = null, CancellationToken cancellationToken = default)
         {
-            return await _repository.IsActiveEmpIdExistsAsync(clientId, empId, excludeUMobId, cancellationToken);
+            return await _repository.IsActiveEmpIdExistsAsync(clientId, empId, productCode, excludeUMobId, cancellationToken);
         }
 
-        public async Task<bool> IsActiveMobileNumberExistsAsync(string mobileNo, int? excludeUMobId = null, CancellationToken cancellationToken = default)
+        public async Task<bool> IsActiveMobileNumberExistsAsync(string mobileNo, string? productCode = null, int? excludeUMobId = null, CancellationToken cancellationToken = default)
         {
-            return await _repository.IsActiveMobileNumberExistsAsync(mobileNo, excludeUMobId, cancellationToken);
+            return await _repository.IsActiveMobileNumberExistsAsync(mobileNo, productCode, excludeUMobId, cancellationToken);
+        }
+
+        private static string NormalizeProductCode(string? productCode)
+        {
+            return string.IsNullOrWhiteSpace(productCode) ? "HRMS" : productCode.Trim().ToUpperInvariant();
         }
 
         private static UserMobileDetailResponseDto MapToResponseDto(UserMobileDetail entity)
@@ -167,6 +184,7 @@ namespace PROWESS_CRM.Services
                 UMobId = entity.UMobId,
                 ClientId = entity.ClientId,
                 EmpId = entity.EmpId,
+                ProductCode = NormalizeProductCode(entity.ProductCode),
                 ClientMobile = entity.ClientMobile,
                 IsActive = entity.IsActive,
                 CreatedBy = entity.CreatedBy,
