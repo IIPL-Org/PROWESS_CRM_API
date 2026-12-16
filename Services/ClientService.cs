@@ -1,4 +1,5 @@
-﻿using PROWESS_CRM.Data;
+using Microsoft.Data.SqlClient;
+using PROWESS_CRM.Data;
 using PROWESS_CRM.Models;
 
 namespace PROWESS_CRM.Services
@@ -23,13 +24,58 @@ namespace PROWESS_CRM.Services
         private readonly IModuleRepository _moduleRepository;
         private readonly IESModuleRepository _esModuleRepository;
         private readonly IHttpClientFactory _httpClientFactory;
+        private readonly IDbConnectionFactory _connectionFactory;
+        private readonly IConfiguration _configuration;
 
-        public ClientService(IClientRepository clientRepository, IModuleRepository moduleRepository, IESModuleRepository esModuleRepository, IHttpClientFactory httpClientFactory)
+        public ClientService(
+            IClientRepository clientRepository,
+            IModuleRepository moduleRepository,
+            IESModuleRepository esModuleRepository,
+            IHttpClientFactory httpClientFactory,
+            IDbConnectionFactory connectionFactory,
+            IConfiguration configuration)
         {
             _clientRepository = clientRepository;
             _moduleRepository = moduleRepository;
             _esModuleRepository = esModuleRepository;
             _httpClientFactory = httpClientFactory;
+            _connectionFactory = connectionFactory;
+            _configuration = configuration;
+        }
+
+        private async Task<string?> ResolveHrmsSyncBaseUrlAsync(
+            int clientId,
+            string? fallbackHrmsApiLink,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                using var conn = await _connectionFactory.CreateConnectionAsync(cancellationToken);
+                const string sql = @"
+                    SELECT TOP 1 Api_Url
+                    FROM dbo.Client_Technical_Config WITH (NOLOCK)
+                    WHERE Client_Id = @ClientId
+                      AND UPPER(LTRIM(RTRIM(ISNULL(Product_Code, '')))) = 'HRMS'
+                      AND UPPER(ISNULL(Is_Active, 'N')) = 'Y'
+                      AND NULLIF(LTRIM(RTRIM(Api_Url)), '') IS NOT NULL
+                    ORDER BY Config_Id DESC;";
+                using var cmd = new SqlCommand(sql, conn);
+                cmd.Parameters.AddWithValue("@ClientId", clientId);
+                var obj = await cmd.ExecuteScalarAsync(cancellationToken);
+                string? techApiUrl = obj?.ToString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(techApiUrl))
+                    return techApiUrl;
+            }
+            catch
+            {
+                // Fall back below
+            }
+
+            if (!string.IsNullOrWhiteSpace(fallbackHrmsApiLink))
+                return fallbackHrmsApiLink.Trim();
+
+            string? cloudUrl = _configuration["HrmsCloudApiUrl"] ?? _configuration["TrialProvisioning:HrmsCloudApiUrl"];
+            return string.IsNullOrWhiteSpace(cloudUrl) ? null : cloudUrl.Trim();
         }
 
         public async Task<ClientResponseDto> CreateClientAsync(CreateClientDto dto, CancellationToken cancellationToken = default)
@@ -120,12 +166,13 @@ namespace PROWESS_CRM.Services
             var assignedModules = allModules.Where(m => assignedModuleIds.Contains(m.ModuleId)).ToList();
 
             // 3. Push to Client's DB
-            if (!string.IsNullOrWhiteSpace(existingClient.HrmsApiLink))
+            string? targetBaseUrl = await ResolveHrmsSyncBaseUrlAsync(dto.ClientId, existingClient.HrmsApiLink, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(targetBaseUrl))
             {
                 try
                 {
-                    string baseUrl = existingClient.HrmsApiLink.TrimEnd('/');
-                    string syncUrl = $"{baseUrl}/api/CrmSync/sync-client-modules";
+                    string baseUrl = targetBaseUrl.TrimEnd('/');
+                    string syncUrl = $"{baseUrl}/api/CrmSync/sync-client-modules?clientId={dto.ClientId}";
 
                     var payload = assignedModules.Select(m => new
                     {
@@ -136,17 +183,24 @@ namespace PROWESS_CRM.Services
                     }).ToList();
 
                     var httpClient = _httpClientFactory.CreateClient();
-                    var content = new System.Net.Http.StringContent(
-                        System.Text.Json.JsonSerializer.Serialize(payload),
-                        System.Text.Encoding.UTF8,
-                        new System.Net.Http.Headers.MediaTypeHeaderValue("application/json"));
+                    using var request = new HttpRequestMessage(HttpMethod.Post, syncUrl)
+                    {
+                        Content = new StringContent(
+                            System.Text.Json.JsonSerializer.Serialize(payload),
+                            System.Text.Encoding.UTF8,
+                            "application/json")
+                    };
+                    string? syncKey = _configuration["TenantRegistry:ApiKey"];
+                    if (!string.IsNullOrWhiteSpace(syncKey))
+                    {
+                        request.Headers.TryAddWithoutValidation("X-CRM-Sync-Key", syncKey.Trim());
+                    }
 
-                    var response = await httpClient.PostAsync(syncUrl, content, cancellationToken);
+                    var response = await httpClient.SendAsync(request, cancellationToken);
                     if (!response.IsSuccessStatusCode)
                     {
                         string err = await response.Content.ReadAsStringAsync(cancellationToken);
                         Console.WriteLine($"Failed to push modules to client {dto.ClientId}. Status: {response.StatusCode}. Error: {err}");
-                        // Optionally throw or log, but for now we won't block the CRM save.
                     }
                 }
                 catch (Exception ex)
@@ -175,12 +229,13 @@ namespace PROWESS_CRM.Services
             var assignedModules = allModules.Where(m => assignedModuleIds.Contains(m.ModuleId)).ToList();
 
             // 3. Push to Client's DB
-            if (!string.IsNullOrWhiteSpace(existingClient.HrmsApiLink))
+            string? targetBaseUrl = await ResolveHrmsSyncBaseUrlAsync(dto.ClientId, existingClient.HrmsApiLink, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(targetBaseUrl))
             {
                 try
                 {
-                    string baseUrl = existingClient.HrmsApiLink.TrimEnd('/');
-                    string syncUrl = $"{baseUrl}/api/CrmSync/sync-client-es-modules";
+                    string baseUrl = targetBaseUrl.TrimEnd('/');
+                    string syncUrl = $"{baseUrl}/api/CrmSync/sync-client-es-modules?clientId={dto.ClientId}";
 
                     var payload = assignedModules.Select(m => new
                     {
@@ -191,12 +246,20 @@ namespace PROWESS_CRM.Services
                     }).ToList();
 
                     var httpClient = _httpClientFactory.CreateClient();
-                    var content = new System.Net.Http.StringContent(
-                        System.Text.Json.JsonSerializer.Serialize(payload),
-                        System.Text.Encoding.UTF8,
-                        new System.Net.Http.Headers.MediaTypeHeaderValue("application/json"));
+                    using var request = new HttpRequestMessage(HttpMethod.Post, syncUrl)
+                    {
+                        Content = new StringContent(
+                            System.Text.Json.JsonSerializer.Serialize(payload),
+                            System.Text.Encoding.UTF8,
+                            "application/json")
+                    };
+                    string? syncKey = _configuration["TenantRegistry:ApiKey"];
+                    if (!string.IsNullOrWhiteSpace(syncKey))
+                    {
+                        request.Headers.TryAddWithoutValidation("X-CRM-Sync-Key", syncKey.Trim());
+                    }
 
-                    var response = await httpClient.PostAsync(syncUrl, content, cancellationToken);
+                    var response = await httpClient.SendAsync(request, cancellationToken);
                     if (!response.IsSuccessStatusCode)
                     {
                         string err = await response.Content.ReadAsStringAsync(cancellationToken);

@@ -1,4 +1,4 @@
-﻿using System.Security.Claims;
+using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using PROWESS_CRM.Models;
@@ -26,10 +26,17 @@ namespace PROWESS_CRM.Controllers
         [ProducesResponseType(typeof(IEnumerable<MenuMaster>), StatusCodes.Status200OK)]
         public async Task<IActionResult> GetUserMenus([FromQuery] string? productCode = null)
         {
-            // Extract role from JWT claim
+            // Extract role and RoleIds from JWT claims
             var roleClaim = User.FindFirst(ClaimTypes.Role)?.Value ?? "User";
+            var roleIdsClaim = User.FindFirst("RoleIds")?.Value ?? User.FindFirst("RoleId")?.Value ?? string.Empty;
+            var roleIds = roleIdsClaim
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(s => int.TryParse(s, out int id) ? id : 0)
+                .Where(id => id > 0)
+                .Distinct()
+                .ToList();
 
-            var menus = await _menuService.GetMenusForRoleAsync(roleClaim, productCode);
+            var menus = await _menuService.GetMenusForRoleAsync(roleClaim, productCode, roleIds);
             return Ok(menus);
         }
     }

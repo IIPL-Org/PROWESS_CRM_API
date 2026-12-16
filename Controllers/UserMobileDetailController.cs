@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc;
 using PROWESS_CRM.Models;
 using PROWESS_CRM.Services;
 
@@ -169,7 +169,31 @@ namespace PROWESS_CRM.Controllers
         }
 
         /// <summary>
-        /// Validates if user mobile number exists and is active along with active Client master, returning client HRMS links.
+        /// Fetches all User Mobile Details across all clients along with Client, Product, and Connection String info.
+        /// </summary>
+        [HttpGet("FetchAllClientEmployeeConnections")]
+        [ProducesResponseType(typeof(ApiResponse<IEnumerable<ClientEmployeeConnectionDto>>), StatusCodes.Status200OK)]
+        public async Task<IActionResult> FetchAllClientEmployeeConnections(
+            [FromQuery] int? clientId,
+            [FromQuery] string? productCode,
+            [FromQuery] string? status,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                var details = await _service.GetAllWithClientAndConnectionAsync(clientId, productCode, status, cancellationToken);
+                return Ok(ApiResponse<IEnumerable<ClientEmployeeConnectionDto>>.SuccessResponse(details, "Client employee connection details retrieved successfully."));
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error fetching client employee connection details");
+                return StatusCode(StatusCodes.Status500InternalServerError,
+                    ApiResponse<IEnumerable<ClientEmployeeConnectionDto>>.FailureResponse("An internal error occurred while fetching client employee connection details."));
+            }
+        }
+
+        /// <summary>
+        /// Validates if user mobile number exists and is active along with active Client master, returning client links and connection string.
         /// </summary>
         [HttpPost("User_Validation")]
         [ProducesResponseType(typeof(ApiResponse<UserValidationResponseDto>), StatusCodes.Status200OK)]

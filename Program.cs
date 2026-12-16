@@ -1,6 +1,8 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Text;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
 using PROWESS_CRM.Data;
@@ -101,6 +103,7 @@ builder.Services.AddScoped<IClientService, ClientService>();
 builder.Services.AddScoped<IUserMobileDetailRepository, UserMobileDetailRepository>();
 builder.Services.AddScoped<IUserMobileDetailService, UserMobileDetailService>();
 builder.Services.AddScoped<IUserRepository, UserRepository>();
+builder.Services.AddScoped<IRoleRepository, RoleRepository>();
 builder.Services.AddScoped<IProductRepository, ProductRepository>();
 builder.Services.AddScoped<IProductService, ProductService>();
 builder.Services.AddScoped<IMenuRepository, MenuRepository>();
@@ -115,6 +118,22 @@ builder.Services.AddScoped<IESModuleService, ESModuleService>();
 builder.Services.AddScoped<IProwessModuleService, ProwessModuleService>();
 builder.Services.AddScoped<IApiOnlyAccessService, ApiOnlyAccessService>();
 builder.Services.AddScoped<IClientRegistrationService, ClientRegistrationService>();
+builder.Services.AddScoped<ITrialRegistrationService, TrialRegistrationService>();
+builder.Services.AddScoped<ISubscriptionPaymentService, SubscriptionPaymentService>();
+builder.Services.AddScoped<IMailOtpRepository, MailOtpRepository>();
+builder.Services.AddScoped<IMailOtpService, MailOtpService>();
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddFixedWindowLimiter("TrialSubmitPolicy", opt =>
+    {
+        opt.Window = TimeSpan.FromMinutes(1);
+        opt.PermitLimit = 10;
+        opt.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+        opt.QueueLimit = 0;
+    });
+});
 
 
 
@@ -157,6 +176,7 @@ if (!app.Environment.IsDevelopment())
 
 app.UseCors("AllowFrontend");
 
+app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 

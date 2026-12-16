@@ -6,7 +6,7 @@ namespace PROWESS_CRM.Data
 {
     public interface IMenuRepository
     {
-        Task<IEnumerable<MenuMaster>> GetMenusByRoleAsync(string roleName, string? productCode = null);
+        Task<IEnumerable<MenuMaster>> GetMenusByRoleAsync(string roleName, string? productCode = null, IEnumerable<int>? roleIds = null);
         Task<IEnumerable<MenuMaster>> GetAllMenusAsync(string? productCode = null);
     }
 
@@ -37,12 +37,13 @@ namespace PROWESS_CRM.Data
             _connectionFactory = connectionFactory;
         }
 
-        public async Task<IEnumerable<MenuMaster>> GetMenusByRoleAsync(string roleName, string? productCode = null)
+        public async Task<IEnumerable<MenuMaster>> GetMenusByRoleAsync(string roleName, string? productCode = null, IEnumerable<int>? roleIds = null)
         {
             var menus = await FetchActiveMenusAsync();
+            var roleIdSet = roleIds?.Where(id => id > 0).ToHashSet();
 
             return menus
-                .Where(m => MatchesRole(m.Roles, roleName) && MatchesProduct(m, productCode))
+                .Where(m => MatchesRole(m, roleName, roleIdSet) && MatchesProduct(m, productCode))
                 .ToList();
         }
 
@@ -71,6 +72,7 @@ namespace PROWESS_CRM.Data
                     ParentMenuId AS ParentId,
                     SortOrder,
                     AllowedRoles AS Roles,
+                    CASE WHEN COL_LENGTH('dbo.MenuMaster', 'AllowedRoleIds') IS NOT NULL THEN AllowedRoleIds ELSE NULL END AS AllowedRoleIds,
                     IsActive,
                     'Main' AS Category,
                     Product_Code,
@@ -86,6 +88,20 @@ namespace PROWESS_CRM.Data
             }
 
             return menus;
+        }
+
+        private static bool MatchesRole(MenuMaster menu, string? roleName, HashSet<int>? roleIdSet)
+        {
+            // Prefer RoleId matching via AllowedRoleIds when available
+            if (roleIdSet != null && roleIdSet.Count > 0 && !string.IsNullOrWhiteSpace(menu.AllowedRoleIds))
+            {
+                var allowedIds = menu.AllowedRoleIds
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+                return allowedIds.Any(idStr => int.TryParse(idStr, out int id) && roleIdSet.Contains(id));
+            }
+
+            return MatchesRole(menu.Roles, roleName);
         }
 
         private static bool MatchesRole(string? allowedRoles, string? roleName)
@@ -140,6 +156,8 @@ namespace PROWESS_CRM.Data
             string roles = GetStringSafe(reader, "Roles");
             if (string.IsNullOrEmpty(roles)) roles = GetStringSafe(reader, "AllowedRoles", "Admin,HR,Manager,User");
 
+            string? allowedRoleIds = GetNullableString(reader, "AllowedRoleIds");
+
             string? productCode = GetNullableString(reader, "ProductCode") ?? GetNullableString(reader, "Product_Code");
             bool isCommon = GetBoolSafe(reader, "IsCommon") || GetBoolSafe(reader, "Is_Common");
 
@@ -152,6 +170,7 @@ namespace PROWESS_CRM.Data
                 ParentId = parentId,
                 SortOrder = GetIntSafe(reader, "SortOrder"),
                 Roles = roles,
+                AllowedRoleIds = allowedRoleIds,
                 IsActive = GetBoolSafe(reader, "IsActive"),
                 Category = GetStringSafe(reader, "Category", "Main"),
                 ProductCode = productCode,

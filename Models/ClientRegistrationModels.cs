@@ -1,4 +1,4 @@
-﻿using System.ComponentModel.DataAnnotations;
+using System.ComponentModel.DataAnnotations;
 using Microsoft.AspNetCore.Http;
 
 namespace PROWESS_CRM.Models
@@ -642,6 +642,36 @@ namespace PROWESS_CRM.Models
         public string? ApiUrl { get; set; }
         public bool IsAllowed { get; set; }
         public string? RejectionReason { get; set; }
+        public bool IsTrial { get; set; }
+        public int? MaxUsers { get; set; }
+        public int? MaxBranches { get; set; }
+        public int? MaxEmployees { get; set; }
+        public DateTime? TrialEndDate { get; set; }
+    }
+
+    public class ResolveBiometricDeviceResponseDto
+    {
+        public int ClientId { get; set; }
+        public string? CustomerCode { get; set; }
+        public string ProductCode { get; set; } = "HRMS";
+        public string MatchedSerial { get; set; } = string.Empty;
+    }
+
+    public class SyncBiometricDevicesRequestDto
+    {
+        public int ClientId { get; set; }
+        public string? CustomerCode { get; set; }
+        public string ProductCode { get; set; } = "HRMS";
+        public List<string> DeviceSerials { get; set; } = new();
+    }
+
+    public class SyncBiometricDevicesResponseDto
+    {
+        public int ClientId { get; set; }
+        public string ProductCode { get; set; } = "HRMS";
+        public int SyncedCount { get; set; }
+        public int SkippedConflictCount { get; set; }
+        public List<string> ConflictingSerials { get; set; } = new();
     }
 
 }
