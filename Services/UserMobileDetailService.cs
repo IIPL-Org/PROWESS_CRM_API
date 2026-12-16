@@ -12,7 +12,7 @@ namespace PROWESS_CRM.Services
         Task<IEnumerable<UserMobileDetailResponseDto>> GetByClientIdAsync(int clientId, string? status = null, CancellationToken cancellationToken = default);
         Task<IEnumerable<UserMobileDetailResponseDto>> GetAllAsync(CancellationToken cancellationToken = default);
         Task<IEnumerable<ClientEmployeeConnectionDto>> GetAllWithClientAndConnectionAsync(int? clientId = null, string? productCode = null, string? status = null, CancellationToken cancellationToken = default);
-        Task<UserValidationResponseDto> ValidateUserMobileAsync(string mobileNo, string? productCode = null, CancellationToken cancellationToken = default);
+        Task<UserValidationResponseDto> ValidateUserMobileAsync(string mobileNo, CancellationToken cancellationToken = default);
         Task<bool> IsActiveEmpIdExistsAsync(int clientId, int empId, string? productCode = null, int? excludeUMobId = null, CancellationToken cancellationToken = default);
         Task<bool> IsActiveMobileNumberExistsAsync(string mobileNo, string? productCode = null, int? excludeUMobId = null, CancellationToken cancellationToken = default);
     }
@@ -146,9 +146,9 @@ namespace PROWESS_CRM.Services
             return await _repository.GetAllWithClientAndConnectionAsync(clientId, productCode, status, cancellationToken);
         }
 
-        public async Task<UserValidationResponseDto> ValidateUserMobileAsync(string mobileNo, string? productCode = null, CancellationToken cancellationToken = default)
+        public async Task<UserValidationResponseDto> ValidateUserMobileAsync(string mobileNo, CancellationToken cancellationToken = default)
         {
-            var result = await _repository.ValidateUserMobileAsync(mobileNo.Trim(), productCode, cancellationToken);
+            var result = await _repository.ValidateUserMobileAsync(mobileNo.Trim(), cancellationToken);
             if (result != null)
             {
                 return result;

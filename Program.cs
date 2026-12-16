@@ -103,6 +103,7 @@ builder.Services.AddScoped<IClientService, ClientService>();
 builder.Services.AddScoped<IUserMobileDetailRepository, UserMobileDetailRepository>();
 builder.Services.AddScoped<IUserMobileDetailService, UserMobileDetailService>();
 builder.Services.AddScoped<IUserRepository, UserRepository>();
+builder.Services.AddScoped<IRoleRepository, RoleRepository>();
 builder.Services.AddScoped<IProductRepository, ProductRepository>();
 builder.Services.AddScoped<IProductService, ProductService>();
 builder.Services.AddScoped<IMenuRepository, MenuRepository>();
@@ -119,6 +120,8 @@ builder.Services.AddScoped<IApiOnlyAccessService, ApiOnlyAccessService>();
 builder.Services.AddScoped<IClientRegistrationService, ClientRegistrationService>();
 builder.Services.AddScoped<ITrialRegistrationService, TrialRegistrationService>();
 builder.Services.AddScoped<ISubscriptionPaymentService, SubscriptionPaymentService>();
+builder.Services.AddScoped<IMailOtpRepository, MailOtpRepository>();
+builder.Services.AddScoped<IMailOtpService, MailOtpService>();
 
 builder.Services.AddRateLimiter(options =>
 {

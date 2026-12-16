@@ -1,11 +1,11 @@
-﻿using PROWESS_CRM.Data;
+using PROWESS_CRM.Data;
 using PROWESS_CRM.Models;
 
 namespace PROWESS_CRM.Services
 {
     public interface IMenuService
     {
-        Task<IEnumerable<MenuMaster>> GetMenusForRoleAsync(string roleName, string? productCode = null);
+        Task<IEnumerable<MenuMaster>> GetMenusForRoleAsync(string roleName, string? productCode = null, IEnumerable<int>? roleIds = null);
     }
 
     public class MenuService : IMenuService
@@ -17,14 +17,15 @@ namespace PROWESS_CRM.Services
             _menuRepository = menuRepository;
         }
 
-        public async Task<IEnumerable<MenuMaster>> GetMenusForRoleAsync(string roleName, string? productCode = null)
+        public async Task<IEnumerable<MenuMaster>> GetMenusForRoleAsync(string roleName, string? productCode = null, IEnumerable<int>? roleIds = null)
         {
-            if (string.IsNullOrWhiteSpace(roleName))
+            bool hasRoleIds = roleIds != null && roleIds.Any(id => id > 0);
+            if (string.IsNullOrWhiteSpace(roleName) && !hasRoleIds)
             {
                 return await _menuRepository.GetAllMenusAsync(productCode);
             }
 
-            return await _menuRepository.GetMenusByRoleAsync(roleName, productCode);
+            return await _menuRepository.GetMenusByRoleAsync(roleName, productCode, roleIds);
         }
     }
 }

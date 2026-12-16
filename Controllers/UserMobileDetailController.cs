@@ -212,7 +212,7 @@ namespace PROWESS_CRM.Controllers
 
             try
             {
-                var result = await _service.ValidateUserMobileAsync(dto.MobileNo, dto.ProductCode, cancellationToken);
+                var result = await _service.ValidateUserMobileAsync(dto.MobileNo, cancellationToken);
                 return Ok(ApiResponse<UserValidationResponseDto>.SuccessResponse(result, result.Message));
             }
             catch (Exception ex)

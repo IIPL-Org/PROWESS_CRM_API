@@ -15,7 +15,7 @@ namespace PROWESS_CRM.Data
         Task<IEnumerable<UserMobileDetail>> GetByClientIdAsync(int clientId, string? status = null, CancellationToken cancellationToken = default);
         Task<IEnumerable<UserMobileDetail>> GetAllAsync(CancellationToken cancellationToken = default);
         Task<IEnumerable<ClientEmployeeConnectionDto>> GetAllWithClientAndConnectionAsync(int? clientId = null, string? productCode = null, string? status = null, CancellationToken cancellationToken = default);
-        Task<UserValidationResponseDto?> ValidateUserMobileAsync(string mobileNo, string? productCode = null, CancellationToken cancellationToken = default);
+        Task<UserValidationResponseDto?> ValidateUserMobileAsync(string mobileNo, CancellationToken cancellationToken = default);
         Task<bool> IsActiveEmpIdExistsAsync(int clientId, int empId, string? productCode = null, int? excludeUMobId = null, CancellationToken cancellationToken = default);
         Task<bool> IsActiveMobileNumberExistsAsync(string mobileNo, string? productCode = null, int? excludeUMobId = null, CancellationToken cancellationToken = default);
         Task<bool> IsClientActiveAsync(int clientId, CancellationToken cancellationToken = default);
@@ -279,10 +279,10 @@ namespace PROWESS_CRM.Data
             return list;
         }
 
-        public async Task<UserValidationResponseDto?> ValidateUserMobileAsync(string mobileNo, string? productCode = null, CancellationToken cancellationToken = default)
+        public async Task<UserValidationResponseDto?> ValidateUserMobileAsync(string mobileNo, CancellationToken cancellationToken = default)
         {
             const string sql = @"
-                SELECT TOP 1
+                SELECT
                     umd.Client_Id,
                     umd.Emp_Id,
                     cm.Customer_Code,
@@ -303,41 +303,63 @@ namespace PROWESS_CRM.Data
                     ON umd.Client_Id = ctc.Client_Id
                    AND UPPER(ISNULL(ctc.Is_Active, 'N')) = 'Y'
                    AND UPPER(LTRIM(RTRIM(ISNULL(NULLIF(umd.Product_Code, ''), 'HRMS')))) = UPPER(LTRIM(RTRIM(ISNULL(ctc.Product_Code, ''))))
-                WHERE umd.Client_Mobile = @Client_Mobile
-                  AND UPPER(umd.Is_Active) = 'Y'
-                  AND UPPER(cm.Is_Active) = 'Y'
-                  AND (@ProductCode IS NULL OR UPPER(LTRIM(RTRIM(ISNULL(NULLIF(umd.Product_Code, ''), 'HRMS')))) = UPPER(LTRIM(RTRIM(@ProductCode))))
+                WHERE LTRIM(RTRIM(umd.Client_Mobile)) = @Client_Mobile
+                  AND UPPER(LTRIM(RTRIM(ISNULL(umd.Is_Active, '')))) = 'Y'
+                  AND UPPER(LTRIM(RTRIM(ISNULL(cm.Is_Active, '')))) = 'Y'
                 ORDER BY
-                    CASE WHEN @ProductCode IS NOT NULL AND UPPER(LTRIM(RTRIM(ISNULL(NULLIF(umd.Product_Code, ''), 'HRMS')))) = UPPER(LTRIM(RTRIM(@ProductCode))) THEN 0 ELSE 1 END,
                     CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(NULLIF(umd.Product_Code, ''), 'HRMS')))) = 'HRMS' THEN 0 ELSE 1 END,
+                    umd.Product_Code ASC,
                     ctc.Config_Id DESC;";
 
             using var connection = await _connectionFactory.CreateConnectionAsync(cancellationToken);
             using var command = new SqlCommand(sql, connection);
             command.Parameters.AddWithValue("@Client_Mobile", mobileNo);
-            command.Parameters.AddWithValue("@ProductCode", string.IsNullOrWhiteSpace(productCode) ? DBNull.Value : productCode.Trim());
 
             using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            if (await reader.ReadAsync(cancellationToken))
+            UserValidationResponseDto? response = null;
+            var seenProducts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            while (await reader.ReadAsync(cancellationToken))
             {
-                return new UserValidationResponseDto
+                int clientId = reader.GetInt32(reader.GetOrdinal("Client_Id"));
+                string? customerCode = reader.IsDBNull(reader.GetOrdinal("Customer_Code")) ? null : reader.GetString(reader.GetOrdinal("Customer_Code"));
+                string? clientName = reader.IsDBNull(reader.GetOrdinal("Client_Name")) ? null : reader.GetString(reader.GetOrdinal("Client_Name"));
+                int empId = reader.GetInt32(reader.GetOrdinal("Emp_Id"));
+                string rowProductCode = (reader.IsDBNull(reader.GetOrdinal("Product_Code")) ? "HRMS" : reader.GetString(reader.GetOrdinal("Product_Code"))).Trim().ToUpperInvariant();
+                string? connStr = ResolveConnectionString(reader);
+                string? apiUrl = reader.IsDBNull(reader.GetOrdinal("Api_Url")) ? null : reader.GetString(reader.GetOrdinal("Api_Url"))?.Trim();
+                string? publishedAppUrl = reader.IsDBNull(reader.GetOrdinal("Published_App_Url")) ? null : reader.GetString(reader.GetOrdinal("Published_App_Url"))?.Trim();
+                string? hrmsApiLink = reader.IsDBNull(reader.GetOrdinal("HRMS_API_Link")) ? null : reader.GetString(reader.GetOrdinal("HRMS_API_Link"));
+
+                if (response == null)
                 {
-                    Status = "Y",
-                    Message = "User mobile validation successful.",
-                    IsExist = true,
-                    ClientId = reader.GetInt32(reader.GetOrdinal("Client_Id")),
-                    CustomerCode = reader.IsDBNull(reader.GetOrdinal("Customer_Code")) ? null : reader.GetString(reader.GetOrdinal("Customer_Code")),
-                    ClientName = reader.IsDBNull(reader.GetOrdinal("Client_Name")) ? null : reader.GetString(reader.GetOrdinal("Client_Name")),
-                    EmpId = reader.GetInt32(reader.GetOrdinal("Emp_Id")),
-                    ProductCode = reader.IsDBNull(reader.GetOrdinal("Product_Code")) ? null : reader.GetString(reader.GetOrdinal("Product_Code"))?.Trim(),
-                    ConnectionString = ResolveConnectionString(reader),
-                    ApiUrl = reader.IsDBNull(reader.GetOrdinal("Api_Url")) ? null : reader.GetString(reader.GetOrdinal("Api_Url"))?.Trim(),
-                    PublishedAppUrl = reader.IsDBNull(reader.GetOrdinal("Published_App_Url")) ? null : reader.GetString(reader.GetOrdinal("Published_App_Url"))?.Trim(),
-                    HrmsApiLink = reader.IsDBNull(reader.GetOrdinal("HRMS_API_Link")) ? null : reader.GetString(reader.GetOrdinal("HRMS_API_Link"))
-                };
+                    response = new UserValidationResponseDto
+                    {
+                        Status = "Y",
+                        Message = "User mobile validation successful.",
+                        IsExist = true,
+                        ClientId = clientId,
+                        CustomerCode = customerCode,
+                        ClientName = clientName
+                    };
+                }
+
+                string dedupeKey = $"{clientId}:{rowProductCode}";
+                if (seenProducts.Add(dedupeKey))
+                {
+                    response.Products.Add(new UserValidationProductDto
+                    {
+                        EmpId = empId,
+                        ProductCode = rowProductCode,
+                        ConnectionString = connStr,
+                        ApiUrl = apiUrl,
+                        PublishedAppUrl = publishedAppUrl,
+                        HrmsApiLink = hrmsApiLink
+                    });
+                }
             }
 
-            return null;
+            return response;
         }
 
         private string? ResolveConnectionString(SqlDataReader reader)

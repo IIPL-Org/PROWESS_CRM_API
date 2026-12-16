@@ -141,7 +141,12 @@ namespace PROWESS_CRM.Services
                     Username = user.Username,
                     Email = user.Email,
                     FullName = user.FullName,
-                    Role = user.Role
+                    RoleId = user.RoleId,
+                    RoleCode = user.RoleCode,
+                    Role = user.Role,
+                    AssignedRoleIds = user.AssignedRoleIds,
+                    AssignedRoleCodes = user.AssignedRoleCodes,
+                    AssignedRoleNames = user.AssignedRoleNames
                 },
                 PermittedProducts = permittedProducts,
                 ActiveProductCode = activeProduct
@@ -159,7 +164,12 @@ namespace PROWESS_CRM.Services
                 Username = user.Username,
                 Email = user.Email,
                 FullName = user.FullName,
-                Role = user.Role
+                RoleId = user.RoleId,
+                RoleCode = user.RoleCode,
+                Role = user.Role,
+                AssignedRoleIds = user.AssignedRoleIds,
+                AssignedRoleCodes = user.AssignedRoleCodes,
+                AssignedRoleNames = user.AssignedRoleNames
             };
         }
 
@@ -197,12 +207,24 @@ namespace PROWESS_CRM.Services
             var securityKey = new SymmetricSecurityKey(keyBytes);
             var credentials = new SigningCredentials(securityKey, SecurityAlgorithms.HmacSha256);
 
+            var roleIdsCsv = user.AssignedRoleIds != null && user.AssignedRoleIds.Count > 0
+                ? string.Join(",", user.AssignedRoleIds)
+                : (user.RoleId?.ToString() ?? string.Empty);
+
+            var roleCodesCsv = user.AssignedRoleCodes != null && user.AssignedRoleCodes.Count > 0
+                ? string.Join(",", user.AssignedRoleCodes)
+                : (user.RoleCode ?? string.Empty);
+
             var claims = new[]
             {
                 new Claim(ClaimTypes.NameIdentifier, user.UserId.ToString()),
                 new Claim(ClaimTypes.Name, user.Username ?? string.Empty),
                 new Claim(ClaimTypes.Email, user.Email ?? string.Empty),
                 new Claim(ClaimTypes.Role, user.Role ?? "User"),
+                new Claim("RoleId", user.RoleId?.ToString() ?? string.Empty),
+                new Claim("RoleIds", roleIdsCsv),
+                new Claim("RoleCode", user.RoleCode ?? string.Empty),
+                new Claim("RoleCodes", roleCodesCsv),
                 new Claim("FullName", user.FullName ?? string.Empty)
             };
 

@@ -1878,15 +1878,16 @@ namespace PROWESS_CRM.Services
                 BEGIN
                     SET @sql = '
                     SELECT 
-                        UserId AS Id,
+                        u.UserId AS Id,
                         ''USERS'' AS Mode,
-                        Username AS Value,
-                        ISNULL(NULLIF(LTRIM(RTRIM(FullName)), ''''), Username) AS Label,
-                        CAST(LEFT(ISNULL(Role, ''User''), 20) AS VARCHAR(20)) AS ExtraCode,
-                        UserId AS SortOrder
-                    FROM dbo.UserMaster
-                    WHERE IsActive = 1
-                    ORDER BY UserId;';
+                        u.Username AS Value,
+                        ISNULL(NULLIF(LTRIM(RTRIM(u.FullName)), ''''), u.Username) AS Label,
+                        CAST(LEFT(COALESCE(r.RoleCode, u.Role, ''User''), 20) AS VARCHAR(20)) AS ExtraCode,
+                        u.UserId AS SortOrder
+                    FROM dbo.UserMaster u
+                    LEFT JOIN dbo.RoleMaster r ON u.RoleId = r.RoleId
+                    WHERE u.IsActive = 1
+                    ORDER BY u.UserId;';
                 END
                 ELSE
                 BEGIN

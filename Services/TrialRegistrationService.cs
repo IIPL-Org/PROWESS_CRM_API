@@ -38,6 +38,7 @@ namespace PROWESS_CRM.Services
     {
         private readonly IDbConnectionFactory _connectionFactory;
         private readonly IClientRegistrationService _clientRegistrationService;
+        private readonly IMailOtpService _mailOtpService;
         private readonly IConfiguration _configuration;
         private readonly IHttpClientFactory _httpClientFactory;
         private readonly ILogger<TrialRegistrationService> _logger;
@@ -45,12 +46,14 @@ namespace PROWESS_CRM.Services
         public TrialRegistrationService(
             IDbConnectionFactory connectionFactory,
             IClientRegistrationService clientRegistrationService,
+            IMailOtpService mailOtpService,
             IConfiguration configuration,
             IHttpClientFactory httpClientFactory,
             ILogger<TrialRegistrationService> logger)
         {
             _connectionFactory = connectionFactory;
             _clientRegistrationService = clientRegistrationService;
+            _mailOtpService = mailOtpService;
             _configuration = configuration;
             _httpClientFactory = httpClientFactory;
             _logger = logger;
@@ -233,28 +236,15 @@ namespace PROWESS_CRM.Services
             string deliveryMode = "DEV_PREVIEW";
             if (type == "EMAIL")
             {
-                string? smtpHost = _configuration["TrialOtp:Smtp:Host"];
-                if (!string.IsNullOrWhiteSpace(smtpHost))
+                var emailResult = await _mailOtpService.SendEmailAsync(new SendEmailRequestDto
                 {
-                    int smtpPort = int.TryParse(_configuration["TrialOtp:Smtp:Port"], out int p) && p > 0 ? p : 587;
-                    bool enableSsl = !bool.TryParse(_configuration["TrialOtp:Smtp:EnableSsl"], out bool ssl) || ssl;
-                    string smtpUser = _configuration["TrialOtp:Smtp:Username"] ?? string.Empty;
-                    string smtpPass = _configuration["TrialOtp:Smtp:Password"] ?? string.Empty;
-                    string fromEmail = _configuration["TrialOtp:Smtp:FromEmail"] ?? smtpUser;
-
-                    using var mail = new MailMessage(fromEmail, target)
-                    {
-                        Subject = "Prowess360 Trial Verification OTP",
-                        Body = $"Your Prowess360 verification OTP is {otp}. It is valid for {expiryMinutes} minutes."
-                    };
-                    using var client = new SmtpClient(smtpHost, smtpPort)
-                    {
-                        EnableSsl = enableSsl,
-                        Credentials = string.IsNullOrEmpty(smtpUser) ? CredentialCache.DefaultNetworkCredentials : new NetworkCredential(smtpUser, smtpPass)
-                    };
-                    await client.SendMailAsync(mail, cancellationToken);
-                    deliveryMode = "SMTP";
-                }
+                    ToEmail = target,
+                    Subject = "Prowess360 Trial Verification OTP",
+                    Body = $"Your Prowess360 verification OTP is {otp}. It is valid for {expiryMinutes} minutes.",
+                    IsHtml = false,
+                    PurposeCode = "TRIAL_OTP"
+                }, cancellationToken);
+                deliveryMode = emailResult.DeliveryMode;
             }
             else if (type == "MOBILE")
             {

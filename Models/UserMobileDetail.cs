@@ -83,9 +83,16 @@ namespace PROWESS_CRM.Models
         [Required(ErrorMessage = "Mobile number is required.")]
         [StringLength(15, ErrorMessage = "Mobile number cannot exceed 15 characters.")]
         public string MobileNo { get; set; } = string.Empty;
+    }
 
-        [StringLength(20)]
-        public string? ProductCode { get; set; }
+    public class UserValidationProductDto
+    {
+        public int EmpId { get; set; }
+        public string ProductCode { get; set; } = string.Empty;
+        public string? ConnectionString { get; set; }
+        public string? ApiUrl { get; set; }
+        public string? PublishedAppUrl { get; set; }
+        public string? HrmsApiLink { get; set; }
     }
 
     // User Validation Response DTO
@@ -97,12 +104,7 @@ namespace PROWESS_CRM.Models
         public int? ClientId { get; set; }
         public string? CustomerCode { get; set; }
         public string? ClientName { get; set; }
-        public int? EmpId { get; set; }
-        public string? ProductCode { get; set; }
-        public string? ConnectionString { get; set; }
-        public string? ApiUrl { get; set; }
-        public string? PublishedAppUrl { get; set; }
-        public string? HrmsApiLink { get; set; }
+        public List<UserValidationProductDto> Products { get; set; } = new();
     }
 
     // Combined Client + Product + Employee + Connection String DTO for Common Admin View
