@@ -15,13 +15,11 @@ namespace PROWESS_CRM.Data
         private readonly IDbConnectionFactory _connectionFactory;
         private readonly ILogger<ProductRepository> _logger;
 
-        // Default fallback suites matching official product portfolio
+        // Default fallback sellable products (excludes internal ADMIN and TICKET suites)
         private static readonly List<ProductMaster> DefaultProducts = new()
         {
-            new ProductMaster { ProductId = 1, ProductCode = "ADMIN", ProductName = "Admin Suit", Description = "Central Administration, Client Management & Licensing", IconName = "MdAdminPanelSettings", ThemeColor = "#2563eb", SortOrder = 1, IsActive = true },
             new ProductMaster { ProductId = 2, ProductCode = "HRMS", ProductName = "Prowess HRMS Connect", Description = "Human Resource Management, Workforce Ops & Payroll Processing", IconName = "MdPeople", ThemeColor = "#059669", SortOrder = 2, IsActive = true },
-            new ProductMaster { ProductId = 3, ProductCode = "ERP", ProductName = "Prowess ERP Connect", Description = "Enterprise Resource Planning, Accounts & Business Operations", IconName = "MdPayments", ThemeColor = "#7c3aed", SortOrder = 3, IsActive = true },
-            new ProductMaster { ProductId = 4, ProductCode = "TICKET", ProductName = "Prowess Ticket", Description = "Helpdesk, Ticketing & Support Management", IconName = "MdConfirmationNumber", ThemeColor = "#d97706", SortOrder = 4, IsActive = true }
+            new ProductMaster { ProductId = 3, ProductCode = "ERP", ProductName = "Prowess ERP Connect", Description = "Enterprise Resource Planning, Accounts & Business Operations", IconName = "MdPayments", ThemeColor = "#7c3aed", SortOrder = 3, IsActive = true }
         };
 
         public ProductRepository(IDbConnectionFactory connectionFactory, ILogger<ProductRepository> logger)
@@ -40,10 +38,20 @@ namespace PROWESS_CRM.Data
                 cmd.CommandText = @"
                     IF EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[Product_Master]') AND type in (N'U'))
                     BEGIN
-                        SELECT Product_Id, Product_Code, Product_Name, Description, Icon_Name, Theme_Color, Sort_Order, Is_Active
-                        FROM dbo.Product_Master
-                        WHERE Is_Active = 1
-                        ORDER BY Sort_Order ASC;
+                        IF EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID(N'[dbo].[Product_Master]') AND name = N'Is_Sellable')
+                        BEGIN
+                            SELECT Product_Id, Product_Code, Product_Name, Description, Icon_Name, Theme_Color, Sort_Order, Is_Active
+                            FROM dbo.Product_Master
+                            WHERE Is_Active = 1 AND ISNULL(Is_Sellable, 1) = 1
+                            ORDER BY Sort_Order ASC;
+                        END
+                        ELSE
+                        BEGIN
+                            SELECT Product_Id, Product_Code, Product_Name, Description, Icon_Name, Theme_Color, Sort_Order, Is_Active
+                            FROM dbo.Product_Master
+                            WHERE Is_Active = 1 AND UPPER(Product_Code) NOT IN ('ADMIN', 'CRM', 'TICKET', 'ESPORTAL')
+                            ORDER BY Sort_Order ASC;
+                        END
                     END
                     ELSE
                     BEGIN

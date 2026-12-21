@@ -6,7 +6,7 @@ namespace PROWESS_CRM.Data
 {
     public interface IMenuRepository
     {
-        Task<IEnumerable<MenuMaster>> GetMenusByRoleAsync(string roleName, string? productCode = null, IEnumerable<int>? roleIds = null);
+        Task<IEnumerable<MenuMaster>> GetMenusByRoleAsync(string roleName, string? productCode = null, IEnumerable<int>? roleIds = null, IEnumerable<string>? roleCodes = null);
         Task<IEnumerable<MenuMaster>> GetAllMenusAsync(string? productCode = null);
     }
 
@@ -37,13 +37,17 @@ namespace PROWESS_CRM.Data
             _connectionFactory = connectionFactory;
         }
 
-        public async Task<IEnumerable<MenuMaster>> GetMenusByRoleAsync(string roleName, string? productCode = null, IEnumerable<int>? roleIds = null)
+        public async Task<IEnumerable<MenuMaster>> GetMenusByRoleAsync(string roleName, string? productCode = null, IEnumerable<int>? roleIds = null, IEnumerable<string>? roleCodes = null)
         {
             var menus = await FetchActiveMenusAsync();
             var roleIdSet = roleIds?.Where(id => id > 0).ToHashSet();
+            var roleCodeSet = roleCodes?
+                .Where(c => !string.IsNullOrWhiteSpace(c))
+                .Select(c => c.Trim())
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             return menus
-                .Where(m => MatchesRole(m, roleName, roleIdSet) && MatchesProduct(m, productCode))
+                .Where(m => MatchesRole(m, roleName, roleIdSet, roleCodeSet) && MatchesProduct(m, productCode))
                 .ToList();
         }
 
@@ -90,9 +94,18 @@ namespace PROWESS_CRM.Data
             return menus;
         }
 
-        private static bool MatchesRole(MenuMaster menu, string? roleName, HashSet<int>? roleIdSet)
+        private static bool MatchesRole(MenuMaster menu, string? roleName, HashSet<int>? roleIdSet, HashSet<string>? roleCodeSet)
         {
-            // Prefer RoleId matching via AllowedRoleIds when available
+            // Admin role always sees all active menus for the selected suite
+            bool isAdmin = string.Equals(roleName?.Trim(), "Admin", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(roleName?.Trim(), "Administrator", StringComparison.OrdinalIgnoreCase)
+                || (roleCodeSet != null && roleCodeSet.Contains("ADMIN"));
+            if (isAdmin)
+            {
+                return true;
+            }
+
+            // When AllowedRoleIds is populated on MenuMaster, match strictly against the user's RoleIds
             if (roleIdSet != null && roleIdSet.Count > 0 && !string.IsNullOrWhiteSpace(menu.AllowedRoleIds))
             {
                 var allowedIds = menu.AllowedRoleIds
@@ -101,7 +114,18 @@ namespace PROWESS_CRM.Data
                 return allowedIds.Any(idStr => int.TryParse(idStr, out int id) && roleIdSet.Contains(id));
             }
 
-            return MatchesRole(menu.Roles, roleName);
+            // Fallback when AllowedRoleIds is null/empty: match AllowedRoles string using roleName and all assigned roleCodes
+            if (MatchesRole(menu.Roles, roleName))
+            {
+                return true;
+            }
+
+            if (roleCodeSet != null && roleCodeSet.Count > 0)
+            {
+                return roleCodeSet.Any(rc => MatchesRole(menu.Roles, rc));
+            }
+
+            return false;
         }
 
         private static bool MatchesRole(string? allowedRoles, string? roleName)

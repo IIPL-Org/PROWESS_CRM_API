@@ -19,13 +19,13 @@ namespace PROWESS_CRM.Services
     public class AuthService : IAuthService
     {
         private readonly IUserRepository _userRepository;
-        private readonly IProductService _productService;
+        private readonly ICrmSuiteService _crmSuiteService;
         private readonly IConfiguration _configuration;
 
-        public AuthService(IUserRepository userRepository, IProductService productService, IConfiguration configuration)
+        public AuthService(IUserRepository userRepository, ICrmSuiteService crmSuiteService, IConfiguration configuration)
         {
             _userRepository = userRepository;
-            _productService = productService;
+            _crmSuiteService = crmSuiteService;
             _configuration = configuration;
         }
 
@@ -84,8 +84,17 @@ namespace PROWESS_CRM.Services
             // 4. Update LastLogin timestamp in DB asynchronously
             await _userRepository.UpdateLastLoginAsync(user.UserId);
 
-            // 5. Fetch accessible products for this user
-            var permittedProducts = (await _productService.GetProductsForUserAsync(user.UserId)).ToList();
+            // 5. Fetch accessible Prowess360 suites for this staff user (from Crm_Suite_Master / User_Suites)
+            var permittedSuites = await _crmSuiteService.GetSuitesForUserAsync(user.UserId);
+            var permittedProducts = permittedSuites.Select(s => new ProductDto
+            {
+                ProductId = s.SuiteId,
+                ProductCode = s.SuiteCode,
+                ProductName = s.SuiteName,
+                Description = s.Description,
+                IconName = s.IconName,
+                ThemeColor = s.ThemeColor
+            }).ToList();
             if (permittedProducts.Count == 0)
             {
                 return new LoginResponse

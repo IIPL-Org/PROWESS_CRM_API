@@ -1,4 +1,4 @@
-﻿namespace PROWESS_CRM.Models
+namespace PROWESS_CRM.Models
 {
     /// <summary>
     /// Represents a Product Suite within the company (e.g., HRMS, Payroll, ESPortal, CRM)
@@ -26,6 +26,70 @@
         public string? Description { get; set; }
         public string? IconName { get; set; }
         public string ThemeColor { get; set; } = "#3b82f6";
+    }
+
+    /// <summary>
+    /// Full Product Master admin DTO for Products &amp; Subscriptions (Section 2.1).
+    /// </summary>
+    public class ProductAdminDto
+    {
+        public int ProductId { get; set; }
+        public string ProductIdentifier { get; set; } = string.Empty; // Permanent ID (e.g., BST-001, ERP-001)
+        public string ProductCode { get; set; } = string.Empty;       // Internal code (e.g., BST, ERP, ERP_CRM)
+        public string ProductName { get; set; } = string.Empty;
+        public string? Category { get; set; }
+        public string? ProductType { get; set; }
+        public bool IsStandalone { get; set; } = true;
+        public bool IsSuiteApp { get; set; } = true;
+        public string? AppIdentifier { get; set; }
+        public string? CurrentVersion { get; set; }
+        public string? Description { get; set; }
+        public string? IconName { get; set; }
+        public string ThemeColor { get; set; } = "#2563eb";
+        public int SortOrder { get; set; } = 0;
+        public int SubscriptionCount { get; set; } = 0;
+        public bool IsActive { get; set; } = true;
+        public DateTime CreatedDate { get; set; }
+        public DateTime? UpdatedDate { get; set; }
+    }
+
+    public class CreateProductAdminRequest
+    {
+        public string ProductIdentifier { get; set; } = string.Empty;
+        public string ProductCode { get; set; } = string.Empty;
+        public string ProductName { get; set; } = string.Empty;
+        public string? Category { get; set; }
+        public string? ProductType { get; set; }
+        public bool IsStandalone { get; set; } = true;
+        public bool IsSuiteApp { get; set; } = true;
+        public string? AppIdentifier { get; set; }
+        public string? CurrentVersion { get; set; }
+        public string? Description { get; set; }
+        public string? IconName { get; set; }
+        public string? ThemeColor { get; set; }
+        public int SortOrder { get; set; } = 0;
+        public bool IsActive { get; set; } = true;
+    }
+
+    public class UpdateProductAdminRequest
+    {
+        // Note: ProductIdentifier is permanent and intentionally cannot be updated.
+        public string ProductName { get; set; } = string.Empty;
+        public string? Category { get; set; }
+        public string? ProductType { get; set; }
+        public bool IsStandalone { get; set; } = true;
+        public bool IsSuiteApp { get; set; } = true;
+        public string? AppIdentifier { get; set; }
+        public string? CurrentVersion { get; set; }
+        public string? Description { get; set; }
+        public string? IconName { get; set; }
+        public string? ThemeColor { get; set; }
+        public int SortOrder { get; set; } = 0;
+    }
+
+    public class ToggleProductStatusRequest
+    {
+        public bool IsActive { get; set; }
     }
 }
 

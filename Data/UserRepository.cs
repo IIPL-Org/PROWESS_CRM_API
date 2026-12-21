@@ -76,9 +76,15 @@ namespace PROWESS_CRM.Data
         public async Task<UserMaster?> GetByIdAsync(int userId)
         {
             using var conn = await _connectionFactory.CreateConnectionAsync();
-            using var cmd = conn.CreateCommand();
+            bool useSuites = await HasUserSuitesTableAsync(conn);
+            string suiteSelect = useSuites
+                ? @"(SELECT STRING_AGG(CAST(us.Suite_Id AS VARCHAR(10)), ',') FROM dbo.User_Suites us WHERE us.User_Id = u.UserId) AS AssignedProductIds,
+                    (SELECT TOP 1 us.Suite_Id FROM dbo.User_Suites us WHERE us.User_Id = u.UserId AND us.Is_Default = 1) AS DefaultProductId,"
+                : @"(SELECT STRING_AGG(CAST(up.Product_Id AS VARCHAR(10)), ',') FROM dbo.User_Products up WHERE up.User_Id = u.UserId) AS AssignedProductIds,
+                    (SELECT TOP 1 up.Product_Id FROM dbo.User_Products up WHERE up.User_Id = u.UserId AND up.Is_Default = 1) AS DefaultProductId,";
 
-            cmd.CommandText = @"
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $@"
                 SELECT 
                     u.UserId, 
                     u.Username, 
@@ -99,8 +105,7 @@ namespace PROWESS_CRM.Data
                     u.CreatedAt, 
                     u.LastLoginAt, 
                     u.LastLoginAt AS LastLogin,
-                    (SELECT STRING_AGG(CAST(up.Product_Id AS VARCHAR(10)), ',') FROM dbo.User_Products up WHERE up.User_Id = u.UserId) AS AssignedProductIds,
-                    (SELECT TOP 1 up.Product_Id FROM dbo.User_Products up WHERE up.User_Id = u.UserId AND up.Is_Default = 1) AS DefaultProductId,
+                    {suiteSelect}
                     (SELECT STRING_AGG(CAST(ur.RoleId AS VARCHAR(10)), ',') FROM dbo.User_Roles ur WHERE ur.UserId = u.UserId) AS AssignedRoleIds,
                     (SELECT STRING_AGG(rm.RoleCode, ',') FROM dbo.User_Roles ur INNER JOIN dbo.RoleMaster rm ON ur.RoleId = rm.RoleId WHERE ur.UserId = u.UserId) AS AssignedRoleCodes,
                     (SELECT STRING_AGG(rm.RoleName, ',') FROM dbo.User_Roles ur INNER JOIN dbo.RoleMaster rm ON ur.RoleId = rm.RoleId WHERE ur.UserId = u.UserId) AS AssignedRoleNames
@@ -148,9 +153,15 @@ namespace PROWESS_CRM.Data
         {
             var list = new List<UserMaster>();
             using var conn = await _connectionFactory.CreateConnectionAsync();
-            using var cmd = conn.CreateCommand();
+            bool useSuites = await HasUserSuitesTableAsync(conn);
+            string suiteSelect = useSuites
+                ? @"(SELECT STRING_AGG(CAST(us.Suite_Id AS VARCHAR(10)), ',') FROM dbo.User_Suites us WHERE us.User_Id = u.UserId) AS AssignedProductIds,
+                    (SELECT TOP 1 us.Suite_Id FROM dbo.User_Suites us WHERE us.User_Id = u.UserId AND us.Is_Default = 1) AS DefaultProductId,"
+                : @"(SELECT STRING_AGG(CAST(up.Product_Id AS VARCHAR(10)), ',') FROM dbo.User_Products up WHERE up.User_Id = u.UserId) AS AssignedProductIds,
+                    (SELECT TOP 1 up.Product_Id FROM dbo.User_Products up WHERE up.User_Id = u.UserId AND up.Is_Default = 1) AS DefaultProductId,";
 
-            cmd.CommandText = @"
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $@"
                 SELECT 
                     u.UserId, 
                     u.Username, 
@@ -171,8 +182,7 @@ namespace PROWESS_CRM.Data
                     u.CreatedAt, 
                     u.LastLoginAt, 
                     u.LastLoginAt AS LastLogin,
-                    (SELECT STRING_AGG(CAST(up.Product_Id AS VARCHAR(10)), ',') FROM dbo.User_Products up WHERE up.User_Id = u.UserId) AS AssignedProductIds,
-                    (SELECT TOP 1 up.Product_Id FROM dbo.User_Products up WHERE up.User_Id = u.UserId AND up.Is_Default = 1) AS DefaultProductId,
+                    {suiteSelect}
                     (SELECT STRING_AGG(CAST(ur.RoleId AS VARCHAR(10)), ',') FROM dbo.User_Roles ur WHERE ur.UserId = u.UserId) AS AssignedRoleIds,
                     (SELECT STRING_AGG(rm.RoleCode, ',') FROM dbo.User_Roles ur INNER JOIN dbo.RoleMaster rm ON ur.RoleId = rm.RoleId WHERE ur.UserId = u.UserId) AS AssignedRoleCodes,
                     (SELECT STRING_AGG(rm.RoleName, ',') FROM dbo.User_Roles ur INNER JOIN dbo.RoleMaster rm ON ur.RoleId = rm.RoleId WHERE ur.UserId = u.UserId) AS AssignedRoleNames
@@ -213,29 +223,15 @@ namespace PROWESS_CRM.Data
             int newId = Convert.ToInt32(scalar);
             user.UserId = newId;
 
-            // Assign product suites into dbo.User_Products
-            var productIds = user.AssignedProductIds != null && user.AssignedProductIds.Count > 0
+            // Assign CRM suites into dbo.User_Suites (or legacy dbo.User_Products)
+            var suiteIds = user.AssignedProductIds != null && user.AssignedProductIds.Count > 0
                 ? user.AssignedProductIds
                 : new List<int> { 1, 2, 3, 4 };
 
-            int defaultId = user.DefaultProductId ?? productIds.FirstOrDefault();
+            int defaultId = user.DefaultProductId ?? suiteIds.FirstOrDefault();
+            await SyncUserSuitesAsync(conn, newId, suiteIds, defaultId, replaceExisting: false);
 
-            foreach (var prodId in productIds)
-            {
-                using var pCmd = conn.CreateCommand();
-                pCmd.CommandText = @"
-                    IF NOT EXISTS (SELECT 1 FROM dbo.User_Products WHERE User_Id = @UserId AND Product_Id = @ProductId)
-                    BEGIN
-                        INSERT INTO dbo.User_Products (User_Id, Product_Id, Is_Default, Assigned_Date)
-                        VALUES (@UserId, @ProductId, @IsDefault, GETUTCDATE());
-                    END";
-                AddParam(pCmd, "@UserId", newId);
-                AddParam(pCmd, "@ProductId", prodId);
-                AddParam(pCmd, "@IsDefault", prodId == defaultId ? 1 : 0);
-                await pCmd.ExecuteNonQueryAsync();
-            }
-
-            user.AssignedProductIds = productIds;
+            user.AssignedProductIds = suiteIds;
             user.DefaultProductId = defaultId;
 
             await SyncUserRolesAsync(conn, newId, user);
@@ -276,32 +272,56 @@ namespace PROWESS_CRM.Data
 
             int rows = await cmd.ExecuteNonQueryAsync();
 
-            // Update assigned product suites if provided
+            // Update assigned CRM suites if provided
             if (user.AssignedProductIds != null && user.AssignedProductIds.Count > 0)
             {
-                using var delCmd = conn.CreateCommand();
-                delCmd.CommandText = "DELETE FROM dbo.User_Products WHERE User_Id = @UserId;";
-                AddParam(delCmd, "@UserId", user.UserId);
-                await delCmd.ExecuteNonQueryAsync();
-
                 int defaultId = user.DefaultProductId ?? user.AssignedProductIds.FirstOrDefault();
-
-                foreach (var prodId in user.AssignedProductIds)
-                {
-                    using var pCmd = conn.CreateCommand();
-                    pCmd.CommandText = @"
-                        INSERT INTO dbo.User_Products (User_Id, Product_Id, Is_Default, Assigned_Date)
-                        VALUES (@UserId, @ProductId, @IsDefault, GETUTCDATE());";
-                    AddParam(pCmd, "@UserId", user.UserId);
-                    AddParam(pCmd, "@ProductId", prodId);
-                    AddParam(pCmd, "@IsDefault", prodId == defaultId ? 1 : 0);
-                    await pCmd.ExecuteNonQueryAsync();
-                }
+                await SyncUserSuitesAsync(conn, user.UserId, user.AssignedProductIds, defaultId, replaceExisting: true);
             }
 
             await SyncUserRolesAsync(conn, user.UserId, user);
 
             return rows > 0;
+        }
+
+        private static async Task<bool> HasUserSuitesTableAsync(IDbConnection conn)
+        {
+            using var checkCmd = conn.CreateCommand();
+            checkCmd.CommandText = "SELECT CASE WHEN OBJECT_ID(N'[dbo].[User_Suites]', N'U') IS NOT NULL THEN 1 ELSE 0 END;";
+            var result = await ((SqlCommand)checkCmd).ExecuteScalarAsync();
+            return result != null && Convert.ToInt32(result) == 1;
+        }
+
+        private static async Task SyncUserSuitesAsync(IDbConnection conn, int userId, List<int> suiteIds, int defaultId, bool replaceExisting)
+        {
+            bool useSuites = await HasUserSuitesTableAsync(conn);
+            string tableName = useSuites ? "dbo.User_Suites" : "dbo.User_Products";
+            string idCol = useSuites ? "Suite_Id" : "Product_Id";
+
+            if (replaceExisting)
+            {
+                using var delCmd = conn.CreateCommand();
+                delCmd.CommandText = $"DELETE FROM {tableName} WHERE User_Id = @UserId;";
+                AddParam(delCmd, "@UserId", userId);
+                await ((SqlCommand)delCmd).ExecuteNonQueryAsync();
+            }
+
+            foreach (var suiteId in suiteIds)
+            {
+                using var pCmd = conn.CreateCommand();
+                pCmd.CommandText = replaceExisting
+                    ? $@"INSERT INTO {tableName} (User_Id, {idCol}, Is_Default, Assigned_Date)
+                         VALUES (@UserId, @SuiteId, @IsDefault, GETUTCDATE());"
+                    : $@"IF NOT EXISTS (SELECT 1 FROM {tableName} WHERE User_Id = @UserId AND {idCol} = @SuiteId)
+                         BEGIN
+                             INSERT INTO {tableName} (User_Id, {idCol}, Is_Default, Assigned_Date)
+                             VALUES (@UserId, @SuiteId, @IsDefault, GETUTCDATE());
+                         END";
+                AddParam(pCmd, "@UserId", userId);
+                AddParam(pCmd, "@SuiteId", suiteId);
+                AddParam(pCmd, "@IsDefault", suiteId == defaultId ? 1 : 0);
+                await ((SqlCommand)pCmd).ExecuteNonQueryAsync();
+            }
         }
 
         private static async Task SyncUserRolesAsync(IDbConnection conn, int userId, UserMaster user)
