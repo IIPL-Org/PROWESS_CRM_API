@@ -1,4 +1,4 @@
-﻿namespace PROWESS_CRM.Models
+namespace PROWESS_CRM.Models
 {
     /// <summary>
     /// Maps to dbo.MenuMaster table for dynamic navigation sidebar
@@ -16,6 +16,11 @@
         /// Comma-separated list of allowed roles, e.g. "Admin,HR,Manager"
         /// </summary>
         public string Roles { get; set; } = "Admin,HR,Manager,User";
+
+        /// <summary>
+        /// Comma-separated list of allowed RoleIds from dbo.RoleMaster, e.g. "1,6,7,8"
+        /// </summary>
+        public string? AllowedRoleIds { get; set; }
 
         public bool IsActive { get; set; } = true;
         public string? Category { get; set; } = "Main";

@@ -2,6 +2,7 @@ using System.Data;
 using System.Security.Cryptography;
 using Microsoft.Data.SqlClient;
 using PROWESS_CRM.Data;
+using PROWESS_CRM.Helpers;
 using PROWESS_CRM.Models;
 
 namespace PROWESS_CRM.Services
@@ -9,6 +10,11 @@ namespace PROWESS_CRM.Services
     public interface IClientRegistrationService
     {
         Task<ClientRegistrationResponseDto> SaveClientRegistrationAsync(ClientRegistrationRequestDto dto, CancellationToken cancellationToken = default);
+        Task<ClientRegistrationResponseDto> SaveClientRegistrationInTransactionAsync(
+            ClientRegistrationRequestDto dto,
+            SqlConnection conn,
+            SqlTransaction transaction,
+            CancellationToken cancellationToken = default);
         Task<ClientRegistrationResponseDto?> GetClientRegistrationByIdAsync(int clientId, CancellationToken cancellationToken = default);
         Task<IEnumerable<ClientRegistrationResponseDto>> GetAllClientRegistrationsAsync(CancellationToken cancellationToken = default);
         Task<IEnumerable<ClientSearchRowDto>> SearchClientsAsync(ClientSearchFilterDto? filter = null, CancellationToken cancellationToken = default);
@@ -20,13 +26,29 @@ namespace PROWESS_CRM.Services
         Task<IEnumerable<ClientDocumentDto>> GetDocumentsByClientIdAsync(int clientId, CancellationToken cancellationToken = default);
         Task<(byte[] FileBytes, string ContentType, string DownloadFileName)?> GetDocumentFileAsync(int documentId, CancellationToken cancellationToken = default);
         Task<bool> DeleteDocumentAsync(int documentId, int actorUserId = 1, CancellationToken cancellationToken = default);
+        Task<TenantResolutionDto?> ResolveTenantAsync(
+            string? customerCode,
+            int? clientId,
+            string productCode = "ERP",
+            string? expectedDeploymentType = null,
+            CancellationToken cancellationToken = default);
+        Task<ResolveBiometricDeviceResponseDto?> ResolveBiometricDeviceAsync(
+            string? deviceSerial,
+            string? macAddress,
+            string productCode = "HRMS",
+            CancellationToken cancellationToken = default);
+        Task<SyncBiometricDevicesResponseDto> SyncBiometricDevicesAsync(
+            SyncBiometricDevicesRequestDto dto,
+            CancellationToken cancellationToken = default);
     }
 
     public class ClientRegistrationService : IClientRegistrationService
     {
         private readonly IDbConnectionFactory _connectionFactory;
         private readonly ILogger<ClientRegistrationService> _logger;
+        private readonly IConfiguration _configuration;
         private readonly string _baseStoragePath;
+        private readonly string? _techEncryptionKey;
 
         public ClientRegistrationService(
             IDbConnectionFactory connectionFactory,
@@ -35,7 +57,140 @@ namespace PROWESS_CRM.Services
         {
             _connectionFactory = connectionFactory;
             _logger = logger;
+            _configuration = configuration;
             _baseStoragePath = configuration["DocumentStorage:BasePath"] ?? @"C:\ProwessCRM\Uploads\ClientDocuments";
+            _techEncryptionKey = configuration["TechnicalConfigEncryption:Key"];
+        }
+
+        private string? EncryptTechField(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            return TechnicalConfigEncryptionHelper.Encrypt(value, _techEncryptionKey);
+        }
+
+        private string? DecryptTechField(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return value;
+            return TechnicalConfigEncryptionHelper.Decrypt(value, _techEncryptionKey);
+        }
+
+        private static string? BuildSqlConnectionString(
+            string? serverHost,
+            int? port,
+            string? dbName,
+            string? dbUser,
+            string? dbPassword)
+        {
+            if (string.IsNullOrWhiteSpace(serverHost) ||
+                string.IsNullOrWhiteSpace(dbName) ||
+                string.IsNullOrWhiteSpace(dbUser) ||
+                string.IsNullOrWhiteSpace(dbPassword))
+            {
+                return null;
+            }
+
+            var builder = new SqlConnectionStringBuilder
+            {
+                DataSource = port.HasValue && port.Value > 0 && port.Value != 1433
+                    ? $"{serverHost.Trim()},{port.Value}"
+                    : serverHost.Trim(),
+                InitialCatalog = dbName.Trim(),
+                UserID = dbUser.Trim(),
+                Password = dbPassword,
+                MultipleActiveResultSets = true,
+                TrustServerCertificate = true
+            };
+            return builder.ConnectionString;
+        }
+
+        private async Task UpsertTechnicalConfigAsync(
+            SqlConnection conn,
+            SqlTransaction transaction,
+            int clientId,
+            string? customerCode,
+            ClientTechnicalDto tc,
+            int actorUserId,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(tc.ProductCode)) return;
+
+            const string upsertTechSql = @"
+                IF EXISTS (SELECT 1 FROM dbo.Client_Technical_Config WHERE Client_Id = @ClientId AND Product_Code = @ProductCode)
+                BEGIN
+                    UPDATE dbo.Client_Technical_Config
+                    SET Deployment_Type   = @DeploymentType,
+                        SQL_Version       = @SqlVersion,
+                        Server_Host       = @ServerHost,
+                        Port              = @Port,
+                        Database_Name     = @DatabaseName,
+                        DB_User           = @DbUser,
+                        DB_Password       = @DbPassword,
+                        Connection_String = @ConnectionString,
+                        Published_App_Url = @PublishedAppUrl,
+                        Api_Url           = @ApiUrl,
+                        Is_Active         = @IsActive,
+                        Technical_Remarks = @TechnicalRemarks,
+                        Modified_By       = @CreatedBy,
+                        Modified_Date     = GETDATE()
+                    WHERE Client_Id = @ClientId AND Product_Code = @ProductCode;
+                END
+                ELSE
+                BEGIN
+                    INSERT INTO dbo.Client_Technical_Config (
+                        Client_Id, Product_Code, Deployment_Type, SQL_Version,
+                        Server_Host, Port, Database_Name, DB_User, DB_Password,
+                        Connection_String, Published_App_Url, Api_Url,
+                        Is_Active, Technical_Remarks, Created_By, Created_Date
+                    )
+                    VALUES (
+                        @ClientId, @ProductCode, @DeploymentType, @SqlVersion,
+                        @ServerHost, @Port, @DatabaseName, @DbUser, @DbPassword,
+                        @ConnectionString, @PublishedAppUrl, @ApiUrl,
+                        @IsActive, @TechnicalRemarks, @CreatedBy, GETDATE()
+                    );
+                END";
+
+            string prodCode = tc.ProductCode.Trim().ToUpperInvariant();
+            string deploy = string.IsNullOrWhiteSpace(tc.DeploymentType) ? "Cloud" : tc.DeploymentType.Trim();
+            // Constraint CK_Client_Tech_Deploy CHECK (Deployment_Type IN ('Cloud', 'Standalone'))
+            if (deploy != "Standalone") deploy = "Cloud";
+
+            string techActive = NormalizeYN(tc.IsActive, "Y");
+
+            string? plainServerHost = DecryptTechField(tc.ServerHost);
+            string? plainDbName = DecryptTechField(tc.DatabaseName);
+            string? plainDbUser = DecryptTechField(tc.DbUser);
+            string? plainDbPassword = DecryptTechField(tc.DbPassword);
+            string? plainConnStr = DecryptTechField(tc.ConnectionString);
+
+            string fallbackPrefix = !string.IsNullOrWhiteSpace(customerCode) ? customerCode.Trim() : clientId.ToString();
+            string resolvedDbName = string.IsNullOrWhiteSpace(plainDbName)
+                ? $"DB_{fallbackPrefix}_{prodCode}"
+                : plainDbName.Trim();
+
+            if (string.IsNullOrWhiteSpace(plainConnStr))
+            {
+                plainConnStr = BuildSqlConnectionString(plainServerHost, tc.Port, resolvedDbName, plainDbUser, plainDbPassword);
+            }
+
+            using var techCmd = new SqlCommand(upsertTechSql, conn, transaction);
+            techCmd.Parameters.AddWithValue("@ClientId", clientId);
+            techCmd.Parameters.AddWithValue("@ProductCode", prodCode);
+            techCmd.Parameters.AddWithValue("@DeploymentType", deploy);
+            techCmd.Parameters.AddWithValue("@SqlVersion", DbStr(tc.SqlVersion) ?? (object)"SQL Server 2022");
+            techCmd.Parameters.AddWithValue("@ServerHost", DbStr(EncryptTechField(plainServerHost)));
+            techCmd.Parameters.AddWithValue("@Port", DbVal(tc.Port ?? 1433));
+            techCmd.Parameters.AddWithValue("@DatabaseName", DbStr(EncryptTechField(resolvedDbName)));
+            techCmd.Parameters.AddWithValue("@DbUser", DbStr(EncryptTechField(plainDbUser)));
+            techCmd.Parameters.AddWithValue("@DbPassword", DbStr(EncryptTechField(plainDbPassword)));
+            techCmd.Parameters.AddWithValue("@ConnectionString", DbStr(EncryptTechField(plainConnStr)));
+            techCmd.Parameters.AddWithValue("@PublishedAppUrl", DbStr(tc.PublishedAppUrl));
+            techCmd.Parameters.AddWithValue("@ApiUrl", DbStr(tc.ApiUrl));
+            techCmd.Parameters.AddWithValue("@IsActive", techActive);
+            techCmd.Parameters.AddWithValue("@TechnicalRemarks", DbStr(tc.TechnicalRemarks));
+            techCmd.Parameters.AddWithValue("@CreatedBy", actorUserId);
+
+            await techCmd.ExecuteNonQueryAsync(cancellationToken);
         }
 
         private static string NormalizeYN(string? val, string defaultVal = "N")
@@ -67,6 +222,40 @@ namespace PROWESS_CRM.Services
 
             try
             {
+                var coreResult = await SaveClientRegistrationInTransactionAsync(dto, conn, transaction, cancellationToken);
+
+                // =========================================================================
+                // 9. COMMIT TRANSACTION (All tables succeeded)
+                // =========================================================================
+                await transaction.CommitAsync(cancellationToken);
+                _logger.LogInformation("Successfully saved Client Registration for Client_Id={ClientId}, Customer_Code={CustomerCode}", coreResult.ClientId, coreResult.CustomerCode);
+
+                var saved = await GetClientRegistrationByIdAsync(coreResult.ClientId, cancellationToken);
+                return saved ?? coreResult;
+            }
+            catch (Exception ex)
+            {
+                // Rollback all changes across Client_Master, Client_Contact, Client_Branch, and Client_Commercial
+                try
+                {
+                    await transaction.RollbackAsync(cancellationToken);
+                }
+                catch (Exception rbEx)
+                {
+                    _logger.LogError(rbEx, "Error rolling back transaction during Client Registration");
+                }
+
+                _logger.LogError(ex, "Transaction rolled back for Client Registration ({ClientName})", dto.ClientName);
+                throw;
+            }
+        }
+
+        public async Task<ClientRegistrationResponseDto> SaveClientRegistrationInTransactionAsync(
+            ClientRegistrationRequestDto dto,
+            SqlConnection conn,
+            SqlTransaction transaction,
+            CancellationToken cancellationToken = default)
+        {
                 int clientId = dto.ClientId.GetValueOrDefault(0);
                 bool isNew = clientId <= 0;
                 if (dto.CreatedBy <= 0)
@@ -503,34 +692,42 @@ namespace PROWESS_CRM.Services
 
                     foreach (var tc in dto.TechnicalConfigs)
                     {
-                        if (string.IsNullOrWhiteSpace(tc.ProductCode)) continue;
+                        //if (string.IsNullOrWhiteSpace(tc.ProductCode)) continue;
 
-                        string prodCode = tc.ProductCode.Trim().ToUpperInvariant();
-                        string deploy = string.IsNullOrWhiteSpace(tc.DeploymentType) ? "Cloud" : tc.DeploymentType.Trim();
-                        // Constraint CK_Client_Tech_Deploy CHECK (Deployment_Type IN ('Cloud', 'Standalone'))
-                        if (deploy != "Standalone") deploy = "Cloud";
+                        //string prodCode = tc.ProductCode.Trim().ToUpperInvariant();
+                        //string deploy = string.IsNullOrWhiteSpace(tc.DeploymentType) ? "Cloud" : tc.DeploymentType.Trim();
+                        //// Constraint CK_Client_Tech_Deploy CHECK (Deployment_Type IN ('Cloud', 'Standalone'))
+                        //if (deploy != "Standalone") deploy = "Cloud";
 
-                        string techActive = NormalizeYN(tc.IsActive, "Y");
-                        string dbName = string.IsNullOrWhiteSpace(tc.DatabaseName) ? $"DB_{customerCode}_{prodCode}" : tc.DatabaseName.Trim();
+                        //string techActive = NormalizeYN(tc.IsActive, "Y");
+                        //string dbName = string.IsNullOrWhiteSpace(tc.DatabaseName) ? $"DB_{customerCode}_{prodCode}" : tc.DatabaseName.Trim();
 
-                        using var techCmd = new SqlCommand(upsertTechSql, conn, transaction);
-                        techCmd.Parameters.AddWithValue("@ClientId", clientId);
-                        techCmd.Parameters.AddWithValue("@ProductCode", prodCode);
-                        techCmd.Parameters.AddWithValue("@DeploymentType", deploy);
-                        techCmd.Parameters.AddWithValue("@SqlVersion", DbStr(tc.SqlVersion) ?? (object)"SQL Server 2022");
-                        techCmd.Parameters.AddWithValue("@ServerHost", DbStr(tc.ServerHost));
-                        techCmd.Parameters.AddWithValue("@Port", DbVal(tc.Port ?? 1433));
-                        techCmd.Parameters.AddWithValue("@DatabaseName", dbName);
-                        techCmd.Parameters.AddWithValue("@DbUser", DbStr(tc.DbUser));
-                        techCmd.Parameters.AddWithValue("@DbPassword", DbStr(tc.DbPassword));
-                        techCmd.Parameters.AddWithValue("@ConnectionString", DbStr(tc.ConnectionString));
-                        techCmd.Parameters.AddWithValue("@PublishedAppUrl", DbStr(tc.PublishedAppUrl));
-                        techCmd.Parameters.AddWithValue("@ApiUrl", DbStr(tc.ApiUrl));
-                        techCmd.Parameters.AddWithValue("@IsActive", techActive);
-                        techCmd.Parameters.AddWithValue("@TechnicalRemarks", DbStr(tc.TechnicalRemarks));
-                        techCmd.Parameters.AddWithValue("@CreatedBy", actorUserId);
+                        //using var techCmd = new SqlCommand(upsertTechSql, conn, transaction);
+                        //techCmd.Parameters.AddWithValue("@ClientId", clientId);
+                        //techCmd.Parameters.AddWithValue("@ProductCode", prodCode);
+                        //techCmd.Parameters.AddWithValue("@DeploymentType", deploy);
+                        //techCmd.Parameters.AddWithValue("@SqlVersion", DbStr(tc.SqlVersion) ?? (object)"SQL Server 2022");
+                        //techCmd.Parameters.AddWithValue("@ServerHost", DbStr(tc.ServerHost));
+                        //techCmd.Parameters.AddWithValue("@Port", DbVal(tc.Port ?? 1433));
+                        //techCmd.Parameters.AddWithValue("@DatabaseName", dbName);
+                        //techCmd.Parameters.AddWithValue("@DbUser", DbStr(tc.DbUser));
+                        //techCmd.Parameters.AddWithValue("@DbPassword", DbStr(tc.DbPassword));
+                        //techCmd.Parameters.AddWithValue("@ConnectionString", DbStr(tc.ConnectionString));
+                        //techCmd.Parameters.AddWithValue("@PublishedAppUrl", DbStr(tc.PublishedAppUrl));
+                        //techCmd.Parameters.AddWithValue("@ApiUrl", DbStr(tc.ApiUrl));
+                        //techCmd.Parameters.AddWithValue("@IsActive", techActive);
+                        //techCmd.Parameters.AddWithValue("@TechnicalRemarks", DbStr(tc.TechnicalRemarks));
+                        //techCmd.Parameters.AddWithValue("@CreatedBy", actorUserId);
 
-                        await techCmd.ExecuteNonQueryAsync(cancellationToken);
+                        //await techCmd.ExecuteNonQueryAsync(cancellationToken);
+                        await UpsertTechnicalConfigAsync(
+                           conn,
+                           transaction,
+                           clientId,
+                           customerCode,
+                           tc,
+                           actorUserId,
+                           cancellationToken);
                     }
                 }
 
@@ -749,35 +946,12 @@ namespace PROWESS_CRM.Services
                     }
                 }
 
-                // =========================================================================
-                // 9. COMMIT TRANSACTION (All tables succeeded)
-                // =========================================================================
-                await transaction.CommitAsync(cancellationToken);
-                _logger.LogInformation("Successfully saved Client Registration for Client_Id={ClientId}, Customer_Code={CustomerCode}", clientId, customerCode);
-
-                var saved = await GetClientRegistrationByIdAsync(clientId, cancellationToken);
-                return saved ?? new ClientRegistrationResponseDto
+                return new ClientRegistrationResponseDto
                 {
                     ClientId = clientId,
                     CustomerCode = customerCode,
                     ClientName = dto.ClientName
                 };
-            }
-            catch (Exception ex)
-            {
-                // Rollback all changes across Client_Master, Client_Contact, Client_Branch, and Client_Commercial
-                try
-                {
-                    await transaction.RollbackAsync(cancellationToken);
-                }
-                catch (Exception rbEx)
-                {
-                    _logger.LogError(rbEx, "Error rolling back transaction during Client Registration");
-                }
-
-                _logger.LogError(ex, "Transaction rolled back for Client Registration ({ClientName})", dto.ClientName);
-                throw;
-            }
         }
 
         private static void BindMasterParameters(
@@ -1015,12 +1189,12 @@ namespace PROWESS_CRM.Services
                         ProductCode = tr["Product_Code"]?.ToString()?.Trim() ?? "ERP",
                         DeploymentType = tr["Deployment_Type"]?.ToString()?.Trim() ?? "Cloud",
                         SqlVersion = tr["SQL_Version"] as string ?? "SQL Server 2022",
-                        ServerHost = tr["Server_Host"] as string,
+                        ServerHost = DecryptTechField(tr["Server_Host"] as string),
                         Port = tr["Port"] == DBNull.Value ? 1433 : Convert.ToInt32(tr["Port"]),
-                        DatabaseName = tr["Database_Name"]?.ToString() ?? string.Empty,
-                        DbUser = tr["DB_User"] as string,
-                        DbPassword = tr["DB_Password"] as string,
-                        ConnectionString = tr["Connection_String"] as string,
+                        DatabaseName = DecryptTechField(tr["Database_Name"] as string) ?? string.Empty,
+                        DbUser = DecryptTechField(tr["DB_User"] as string),
+                        DbPassword = DecryptTechField(tr["DB_Password"] as string),
+                        ConnectionString = DecryptTechField(tr["Connection_String"] as string),
                         PublishedAppUrl = tr["Published_App_Url"] as string,
                         ApiUrl = tr["Api_Url"] as string,
                         IsActive = tr["Is_Active"]?.ToString()?.Trim() ?? "Y",
@@ -1704,15 +1878,16 @@ namespace PROWESS_CRM.Services
                 BEGIN
                     SET @sql = '
                     SELECT 
-                        UserId AS Id,
+                        u.UserId AS Id,
                         ''USERS'' AS Mode,
-                        Username AS Value,
-                        ISNULL(NULLIF(LTRIM(RTRIM(FullName)), ''''), Username) AS Label,
-                        CAST(LEFT(ISNULL(Role, ''User''), 20) AS VARCHAR(20)) AS ExtraCode,
-                        UserId AS SortOrder
-                    FROM dbo.UserMaster
-                    WHERE IsActive = 1
-                    ORDER BY UserId;';
+                        u.Username AS Value,
+                        ISNULL(NULLIF(LTRIM(RTRIM(u.FullName)), ''''), u.Username) AS Label,
+                        CAST(LEFT(COALESCE(r.RoleCode, u.Role, ''User''), 20) AS VARCHAR(20)) AS ExtraCode,
+                        u.UserId AS SortOrder
+                    FROM dbo.UserMaster u
+                    LEFT JOIN dbo.RoleMaster r ON u.RoleId = r.RoleId
+                    WHERE u.IsActive = 1
+                    ORDER BY u.UserId;';
                 END
                 ELSE
                 BEGIN
@@ -2103,26 +2278,38 @@ namespace PROWESS_CRM.Services
                         END";
 
                     var tc = dto.UpdatedConfig;
-                    string deploy = tc.DeploymentType == "Standalone" ? "Standalone" : "Cloud";
-                    string dbName = string.IsNullOrWhiteSpace(tc.DatabaseName) ? $"DB_{dto.ClientId}_{prodCode}" : tc.DatabaseName.Trim();
+                    //string deploy = tc.DeploymentType == "Standalone" ? "Standalone" : "Cloud";
+                    //string dbName = string.IsNullOrWhiteSpace(tc.DatabaseName) ? $"DB_{dto.ClientId}_{prodCode}" : tc.DatabaseName.Trim();
 
-                    using var tCmd = new SqlCommand(upsertTechSql, conn, transaction);
-                    tCmd.Parameters.AddWithValue("@ClientId", dto.ClientId);
-                    tCmd.Parameters.AddWithValue("@ProductCode", prodCode);
-                    tCmd.Parameters.AddWithValue("@DeploymentType", deploy);
-                    tCmd.Parameters.AddWithValue("@SqlVersion", DbStr(tc.SqlVersion) ?? (object)"SQL Server 2022");
-                    tCmd.Parameters.AddWithValue("@ServerHost", DbStr(tc.ServerHost));
-                    tCmd.Parameters.AddWithValue("@Port", DbVal(tc.Port ?? 1433));
-                    tCmd.Parameters.AddWithValue("@DatabaseName", dbName);
-                    tCmd.Parameters.AddWithValue("@DbUser", DbStr(tc.DbUser));
-                    tCmd.Parameters.AddWithValue("@DbPassword", DbStr(tc.DbPassword));
-                    tCmd.Parameters.AddWithValue("@ConnectionString", DbStr(tc.ConnectionString));
-                    tCmd.Parameters.AddWithValue("@PublishedAppUrl", DbStr(tc.PublishedAppUrl));
-                    tCmd.Parameters.AddWithValue("@ApiUrl", DbStr(tc.ApiUrl));
-                    tCmd.Parameters.AddWithValue("@IsActive", NormalizeYN(tc.IsActive, "Y"));
-                    tCmd.Parameters.AddWithValue("@TechnicalRemarks", DbStr(tc.TechnicalRemarks));
-                    tCmd.Parameters.AddWithValue("@CreatedBy", actor);
-                    await tCmd.ExecuteNonQueryAsync(cancellationToken);
+                    //using var tCmd = new SqlCommand(upsertTechSql, conn, transaction);
+                    //tCmd.Parameters.AddWithValue("@ClientId", dto.ClientId);
+                    //tCmd.Parameters.AddWithValue("@ProductCode", prodCode);
+                    //tCmd.Parameters.AddWithValue("@DeploymentType", deploy);
+                    //tCmd.Parameters.AddWithValue("@SqlVersion", DbStr(tc.SqlVersion) ?? (object)"SQL Server 2022");
+                    //tCmd.Parameters.AddWithValue("@ServerHost", DbStr(tc.ServerHost));
+                    //tCmd.Parameters.AddWithValue("@Port", DbVal(tc.Port ?? 1433));
+                    //tCmd.Parameters.AddWithValue("@DatabaseName", dbName);
+                    //tCmd.Parameters.AddWithValue("@DbUser", DbStr(tc.DbUser));
+                    //tCmd.Parameters.AddWithValue("@DbPassword", DbStr(tc.DbPassword));
+                    //tCmd.Parameters.AddWithValue("@ConnectionString", DbStr(tc.ConnectionString));
+                    //tCmd.Parameters.AddWithValue("@PublishedAppUrl", DbStr(tc.PublishedAppUrl));
+                    //tCmd.Parameters.AddWithValue("@ApiUrl", DbStr(tc.ApiUrl));
+                    //tCmd.Parameters.AddWithValue("@IsActive", NormalizeYN(tc.IsActive, "Y"));
+                    //tCmd.Parameters.AddWithValue("@TechnicalRemarks", DbStr(tc.TechnicalRemarks));
+                    //tCmd.Parameters.AddWithValue("@CreatedBy", actor);
+                    //await tCmd.ExecuteNonQueryAsync(cancellationToken);
+                    if (string.IsNullOrWhiteSpace(tc.ProductCode))
+                    {
+                        tc.ProductCode = prodCode;
+                    }
+                    await UpsertTechnicalConfigAsync(
+                        conn,
+                        transaction,
+                        dto.ClientId,
+                        null,
+                        tc,
+                        actorUserId,
+                        cancellationToken);
                 }
 
                 await transaction.CommitAsync(cancellationToken);
@@ -2346,6 +2533,764 @@ namespace PROWESS_CRM.Services
 
             int affected = await cmd.ExecuteNonQueryAsync(cancellationToken);
             return affected > 0;
+        }
+
+        public async Task<TenantResolutionDto?> ResolveTenantAsync(
+            string? customerCode,
+            int? clientId,
+            string productCode = "ERP",
+            string? expectedDeploymentType = null,
+            CancellationToken cancellationToken = default)
+        {
+            string normalizedCode = (customerCode ?? string.Empty).Trim();
+            string normalizedProduct = string.IsNullOrWhiteSpace(productCode)
+                ? "ERP"
+                : productCode.Trim().ToUpperInvariant();
+
+            if (string.IsNullOrWhiteSpace(normalizedCode) && (!clientId.HasValue || clientId.Value <= 0))
+            {
+                return null;
+            }
+
+            using var conn = await _connectionFactory.CreateConnectionAsync(cancellationToken);
+
+            const string masterSql = @"
+                SELECT TOP 1
+                    Client_Id,
+                    Customer_Code,
+                    Client_Name,
+                    ISNULL(Customer_Status, '') AS Customer_Status,
+                    ISNULL(Is_Active, 'N') AS Is_Active
+                FROM dbo.Client_Master WITH (NOLOCK)
+                WHERE (@ClientId IS NOT NULL AND Client_Id = @ClientId)
+                   OR (@ClientId IS NULL AND UPPER(LTRIM(RTRIM(ISNULL(Customer_Code, '')))) = UPPER(@CustomerCode));";
+
+            TenantResolutionDto? result = null;
+            using (var cmd = new SqlCommand(masterSql, conn))
+            {
+                cmd.Parameters.AddWithValue("@ClientId", clientId.HasValue && clientId.Value > 0 ? clientId.Value : DBNull.Value);
+                cmd.Parameters.AddWithValue("@CustomerCode", normalizedCode);
+
+                using var rdr = await cmd.ExecuteReaderAsync(cancellationToken);
+                if (await rdr.ReadAsync(cancellationToken))
+                {
+                    result = new TenantResolutionDto
+                    {
+                        ClientId = Convert.ToInt32(rdr["Client_Id"]),
+                        CustomerCode = rdr["Customer_Code"]?.ToString()?.Trim() ?? string.Empty,
+                        ClientName = rdr["Client_Name"]?.ToString()?.Trim() ?? string.Empty,
+                        CustomerStatus = rdr["Customer_Status"]?.ToString()?.Trim() ?? string.Empty,
+                        IsActive = NormalizeYN(rdr["Is_Active"]?.ToString(), "N"),
+                        ProductCode = normalizedProduct
+                    };
+                }
+            }
+
+            if (result == null)
+            {
+                return null;
+            }
+
+            if (!string.Equals(result.IsActive, "Y", StringComparison.OrdinalIgnoreCase))
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Customer '{result.CustomerCode}' is inactive in CRM.";
+                return result;
+            }
+
+            bool isCustomerActiveOrTrial =
+                string.Equals(result.CustomerStatus, "Active", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(result.CustomerStatus, "Trial", StringComparison.OrdinalIgnoreCase);
+
+            if (!isCustomerActiveOrTrial)
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Customer '{result.CustomerCode}' is not active or on trial (status: '{result.CustomerStatus}').";
+                return result;
+            }
+
+            // 1. Check product-level subscription entitlement (supports partial conversion per product)
+            var subInfo = await GetProductSubscriptionAsync(conn, result.ClientId, normalizedProduct, cancellationToken);
+            if (subInfo != null)
+            {
+                if (!string.Equals(subInfo.Value.IsActive, "Y", StringComparison.OrdinalIgnoreCase))
+                {
+                    result.IsAllowed = false;
+                    result.RejectionReason = $"Subscription for product '{normalizedProduct}' is inactive.";
+                    return result;
+                }
+
+                string subType = subInfo.Value.SubscriptionType;
+                string subStatus = subInfo.Value.SubscriptionStatus;
+                result.MaxUsers = subInfo.Value.LicensedUsers;
+                result.MaxBranches = subInfo.Value.BranchLimit;
+
+                bool isTrialEntitlement =
+                    string.Equals(subType, "Trial", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(subStatus, "Trial", StringComparison.OrdinalIgnoreCase);
+
+                if (isTrialEntitlement)
+                {
+                    return await ResolveTrialTenantAsync(conn, result, normalizedProduct, expectedDeploymentType, cancellationToken);
+                }
+
+                if (string.Equals(subStatus, "Suspended", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(subStatus, "Cancelled", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(subStatus, "Expired", StringComparison.OrdinalIgnoreCase))
+                {
+                    result.IsAllowed = false;
+                    result.RejectionReason = $"Subscription for product '{normalizedProduct}' is '{subStatus}'.";
+                    return result;
+                }
+
+                // Check paid subscription expiry (skip for Perpetual + AMC)
+                if (!string.Equals(subType, "Perpetual + AMC", StringComparison.OrdinalIgnoreCase) &&
+                    subInfo.Value.EndDate.HasValue &&
+                    subInfo.Value.EndDate.Value.Date < DateTime.Today)
+                {
+                    if (string.Equals(subStatus, "Confirmed", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(subStatus, "Active", StringComparison.OrdinalIgnoreCase))
+                    {
+                        const string expireSubSql = @"
+                            UPDATE dbo.Client_Subscription
+                            SET Subscription_Status = 'Expired', Modified_Date = GETDATE()
+                            WHERE Client_Id = @ClientId
+                              AND UPPER(LTRIM(RTRIM(ISNULL(Product_Code, '')))) = @ProductCode
+                              AND Subscription_Status IN ('Confirmed', 'Active');";
+                        using var esCmd = new SqlCommand(expireSubSql, conn);
+                        esCmd.Parameters.AddWithValue("@ClientId", result.ClientId);
+                        esCmd.Parameters.AddWithValue("@ProductCode", normalizedProduct);
+                        await esCmd.ExecuteNonQueryAsync(cancellationToken);
+                    }
+
+                    result.IsAllowed = false;
+                    result.RejectionReason = $"Subscription for product '{normalizedProduct}' has expired on {subInfo.Value.EndDate.Value:dd-MMM-yyyy}.";
+                    return result;
+                }
+
+                // Active paid subscription -> resolve via Client_Technical_Config
+                return await ResolvePaidTechnicalConfigAsync(conn, result, normalizedProduct, expectedDeploymentType, cancellationToken);
+            }
+
+            // 2. Fallback: if Customer_Status is Trial (or has a Client_Trial_Details row), resolve via Trial path
+            if (string.Equals(result.CustomerStatus, "Trial", StringComparison.OrdinalIgnoreCase))
+            {
+                return await ResolveTrialTenantAsync(conn, result, normalizedProduct, expectedDeploymentType, cancellationToken);
+            }
+
+            // 3. Legacy Active paid customer without Client_Subscription row -> preserve existing Client_Technical_Config path
+            return await ResolvePaidTechnicalConfigAsync(conn, result, normalizedProduct, expectedDeploymentType, cancellationToken);
+        }
+
+        private static async Task<(string SubscriptionType, string SubscriptionStatus, string IsActive, int? LicensedUsers, int? BranchLimit, DateTime? EndDate)?> GetProductSubscriptionAsync(
+            SqlConnection conn,
+            int clientId,
+            string normalizedProduct,
+            CancellationToken cancellationToken)
+        {
+            const string subSql = @"
+                SELECT TOP 1
+                    ISNULL(Subscription_Type, '') AS Subscription_Type,
+                    ISNULL(Subscription_Status, '') AS Subscription_Status,
+                    ISNULL(Is_Active, 'N') AS Is_Active,
+                    Licensed_Users,
+                    Branch_Limit,
+                    End_Date
+                FROM dbo.Client_Subscription WITH (NOLOCK)
+                WHERE Client_Id = @ClientId
+                  AND UPPER(LTRIM(RTRIM(ISNULL(Product_Code, '')))) = @ProductCode
+                ORDER BY Subscription_Id DESC;";
+
+            using var cmd = new SqlCommand(subSql, conn);
+            cmd.Parameters.AddWithValue("@ClientId", clientId);
+            cmd.Parameters.AddWithValue("@ProductCode", normalizedProduct);
+
+            using var rdr = await cmd.ExecuteReaderAsync(cancellationToken);
+            if (!await rdr.ReadAsync(cancellationToken))
+            {
+                return null;
+            }
+
+            return (
+                rdr["Subscription_Type"]?.ToString()?.Trim() ?? string.Empty,
+                rdr["Subscription_Status"]?.ToString()?.Trim() ?? string.Empty,
+                NormalizeYN(rdr["Is_Active"]?.ToString(), "N"),
+                rdr["Licensed_Users"] == DBNull.Value ? null : Convert.ToInt32(rdr["Licensed_Users"]),
+                rdr["Branch_Limit"] == DBNull.Value ? null : Convert.ToInt32(rdr["Branch_Limit"]),
+                rdr["End_Date"] == DBNull.Value ? null : Convert.ToDateTime(rdr["End_Date"])
+            );
+        }
+
+        private async Task<TenantResolutionDto> ResolveTrialTenantAsync(
+            SqlConnection conn,
+            TenantResolutionDto result,
+            string normalizedProduct,
+            string? expectedDeploymentType,
+            CancellationToken cancellationToken)
+        {
+            if (!string.IsNullOrWhiteSpace(expectedDeploymentType) &&
+                !string.Equals("Trial", expectedDeploymentType.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals("Cloud", expectedDeploymentType.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Trial customer '{result.CustomerCode}' is not configured for '{expectedDeploymentType.Trim()}' deployment.";
+                return result;
+            }
+
+            const string trialSql = @"
+                IF OBJECT_ID('dbo.Client_Trial_Details', 'U') IS NOT NULL
+                BEGIN
+                    SELECT TOP 1
+                        t.Trial_Id,
+                        ISNULL(t.Trial_Status, '') AS Trial_Status,
+                        t.Trial_End_Date,
+                        t.Trial_Database_Key,
+                        t.Trial_Database_Name,
+                        t.Expected_Users,
+                        t.Expected_Branches,
+                        t.Expected_Employees
+                    FROM dbo.Client_Trial_Details t WITH (NOLOCK)
+                    INNER JOIN dbo.Product_Master p WITH (NOLOCK) ON p.Product_Id = t.Product_Id
+                    WHERE t.Client_Id = @ClientId
+                      AND UPPER(LTRIM(RTRIM(ISNULL(p.Product_Code, '')))) = @ProductCode
+                    ORDER BY t.Trial_Id DESC;
+                END";
+
+            int trialId = 0;
+            string trialStatus = string.Empty;
+            DateTime? trialEndDate = null;
+            string? trialDbKey = null;
+            string? trialDbName = null;
+            int? expectedUsers = null;
+            int? expectedBranches = null;
+            int? expectedEmployees = null;
+            bool trialFound = false;
+
+            using (var cmd = new SqlCommand(trialSql, conn))
+            {
+                cmd.Parameters.AddWithValue("@ClientId", result.ClientId);
+                cmd.Parameters.AddWithValue("@ProductCode", normalizedProduct);
+
+                using var rdr = await cmd.ExecuteReaderAsync(cancellationToken);
+                if (await rdr.ReadAsync(cancellationToken))
+                {
+                    trialFound = true;
+                    trialId = Convert.ToInt32(rdr["Trial_Id"]);
+                    trialStatus = rdr["Trial_Status"]?.ToString()?.Trim().ToUpperInvariant() ?? string.Empty;
+                    trialEndDate = rdr["Trial_End_Date"] == DBNull.Value ? null : Convert.ToDateTime(rdr["Trial_End_Date"]);
+                    trialDbKey = rdr["Trial_Database_Key"] as string;
+                    trialDbName = rdr["Trial_Database_Name"] as string;
+                    expectedUsers = rdr["Expected_Users"] == DBNull.Value ? null : Convert.ToInt32(rdr["Expected_Users"]);
+                    expectedBranches = rdr["Expected_Branches"] == DBNull.Value ? null : Convert.ToInt32(rdr["Expected_Branches"]);
+                    expectedEmployees = rdr["Expected_Employees"] == DBNull.Value ? null : Convert.ToInt32(rdr["Expected_Employees"]);
+                }
+            }
+
+            if (!trialFound)
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Product '{normalizedProduct}' is not subscribed or has no trial record for '{result.CustomerCode}'.";
+                return result;
+            }
+
+            if (trialStatus == "SUSPENDED")
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Trial for product '{normalizedProduct}' is suspended.";
+                return result;
+            }
+
+            if (trialStatus == "REJECTED")
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Trial for product '{normalizedProduct}' was rejected.";
+                return result;
+            }
+
+            if (trialStatus == "EXPIRED" || (trialEndDate.HasValue && trialEndDate.Value < DateTime.Now))
+            {
+                if (trialStatus == "ACTIVE" && trialId > 0)
+                {
+                    const string expireSql = @"
+                        UPDATE dbo.Client_Trial_Details
+                        SET Trial_Status = 'EXPIRED', Expired_Date = GETDATE(), Modified_Date = GETDATE()
+                        WHERE Trial_Id = @TrialId AND Trial_Status = 'ACTIVE';";
+                    using var expCmd = new SqlCommand(expireSql, conn);
+                    expCmd.Parameters.AddWithValue("@TrialId", trialId);
+                    await expCmd.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                result.IsAllowed = false;
+                result.IsTrial = true;
+                result.TrialEndDate = trialEndDate;
+                result.RejectionReason = $"Trial for product '{normalizedProduct}' has expired.";
+                return result;
+            }
+
+            if (trialStatus != "ACTIVE")
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Trial for product '{normalizedProduct}' is not active (status: '{trialStatus}').";
+                return result;
+            }
+
+            string? resolvedDummyConn = null;
+            string? provServerConn = _configuration["TrialProvisioning:ServerConnectionString"];
+
+            if (!string.IsNullOrWhiteSpace(trialDbName) && !string.IsNullOrWhiteSpace(provServerConn))
+            {
+                string? primaryCrmConn = _configuration.GetConnectionString("DefaultConnection");
+                if (!string.IsNullOrWhiteSpace(primaryCrmConn) &&
+                    string.Equals(provServerConn.Trim(), primaryCrmConn.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    result.IsAllowed = false;
+                    result.RejectionReason = "Security block: TrialProvisioning cannot point to the primary CRM database.";
+                    return result;
+                }
+
+                var builder = new SqlConnectionStringBuilder(provServerConn.Trim())
+                {
+                    InitialCatalog = trialDbName.Trim(),
+                    MultipleActiveResultSets = true,
+                    TrustServerCertificate = true
+                };
+                resolvedDummyConn = builder.ConnectionString;
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(trialDbKey))
+                {
+                    result.IsAllowed = false;
+                    result.RejectionReason = $"Missing trial database mapping for '{normalizedProduct}'.";
+                    return result;
+                }
+
+                string normalizedKey = trialDbKey.Trim();
+                string? rawDummyConn = _configuration[$"TrialDatabases:{normalizedKey}"];
+                if (string.IsNullOrWhiteSpace(rawDummyConn))
+                {
+                    result.IsAllowed = false;
+                    result.RejectionReason = $"Missing server-side TrialDatabases configuration for key '{normalizedKey}'.";
+                    return result;
+                }
+
+                string? primaryCrmConn = _configuration.GetConnectionString("DefaultConnection");
+                if (!string.IsNullOrWhiteSpace(primaryCrmConn) &&
+                    string.Equals(rawDummyConn.Trim(), primaryCrmConn.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    result.IsAllowed = false;
+                    result.RejectionReason = "Security block: trial database cannot point to the primary CRM database.";
+                    return result;
+                }
+
+                resolvedDummyConn = rawDummyConn.Trim();
+                try
+                {
+                    var builder = new SqlConnectionStringBuilder(resolvedDummyConn);
+                    if (!resolvedDummyConn.Contains("MultipleActiveResultSets", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.MultipleActiveResultSets = true;
+                    }
+                    if (!resolvedDummyConn.Contains("TrustServerCertificate", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.TrustServerCertificate = true;
+                    }
+                    resolvedDummyConn = builder.ConnectionString;
+                }
+                catch
+                {
+                    // Keep trimmed connection string if custom keywords prevent parsing.
+                }
+            }
+
+            string? encryptedConnStr = EncryptTechField(resolvedDummyConn);
+            if (string.IsNullOrWhiteSpace(encryptedConnStr))
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Failed to encrypt trial database connection string for '{result.CustomerCode}' ({normalizedProduct}).";
+                return result;
+            }
+
+            result.DeploymentType = "Cloud";
+            result.TechConfigIsActive = "Y";
+            result.ConnectionString = encryptedConnStr;
+            result.IsAllowed = true;
+            result.IsTrial = true;
+            result.MaxUsers = expectedUsers ?? result.MaxUsers;
+            result.MaxBranches = expectedBranches ?? result.MaxBranches;
+            result.MaxEmployees = expectedEmployees;
+            result.TrialEndDate = trialEndDate;
+            return result;
+        }
+
+        private async Task<TenantResolutionDto> ResolvePaidTechnicalConfigAsync(
+            SqlConnection conn,
+            TenantResolutionDto result,
+            string normalizedProduct,
+            string? expectedDeploymentType,
+            CancellationToken cancellationToken)
+        {
+
+            const string techSql = @"
+                SELECT TOP 1
+                    Deployment_Type,
+                    Server_Host,
+                    Port,
+                    Database_Name,
+                    DB_User,
+                    DB_Password,
+                    Connection_String,
+                    Published_App_Url,
+                    Api_Url,
+                    ISNULL(Is_Active, 'N') AS Is_Active
+                FROM dbo.Client_Technical_Config WITH (NOLOCK)
+                WHERE Client_Id = @ClientId
+                  AND UPPER(LTRIM(RTRIM(ISNULL(Product_Code, '')))) = @ProductCode
+                ORDER BY CASE WHEN UPPER(ISNULL(Is_Active, 'N')) = 'Y' THEN 0 ELSE 1 END, Config_Id DESC;";
+
+            bool techFound = false;
+            string? serverHost = null;
+            int? port = null;
+            string? dbName = null;
+            string? dbUser = null;
+            string? dbPassword = null;
+            string? rawConnStr = null;
+
+            using (var tCmd = new SqlCommand(techSql, conn))
+            {
+                tCmd.Parameters.AddWithValue("@ClientId", result.ClientId);
+                tCmd.Parameters.AddWithValue("@ProductCode", normalizedProduct);
+
+                using var tRdr = await tCmd.ExecuteReaderAsync(cancellationToken);
+                if (await tRdr.ReadAsync(cancellationToken))
+                {
+                    techFound = true;
+                    result.DeploymentType = tRdr["Deployment_Type"]?.ToString()?.Trim() ?? string.Empty;
+                    result.TechConfigIsActive = NormalizeYN(tRdr["Is_Active"]?.ToString(), "N");
+                    result.PublishedAppUrl = tRdr["Published_App_Url"] as string;
+                    result.ApiUrl = tRdr["Api_Url"] as string;
+                    serverHost = tRdr["Server_Host"] as string;
+                    port = tRdr["Port"] == DBNull.Value ? null : Convert.ToInt32(tRdr["Port"]);
+                    dbName = tRdr["Database_Name"] as string;
+                    dbUser = tRdr["DB_User"] as string;
+                    dbPassword = tRdr["DB_Password"] as string;
+                    rawConnStr = tRdr["Connection_String"] as string;
+                }
+            }
+
+            if (!techFound)
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"No technical configuration found in Client_Technical_Config for product '{normalizedProduct}'.";
+                return result;
+            }
+
+            if (!string.Equals(result.TechConfigIsActive, "Y", StringComparison.OrdinalIgnoreCase))
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Technical configuration for '{normalizedProduct}' is inactive.";
+                return result;
+            }
+
+            if (!string.IsNullOrWhiteSpace(expectedDeploymentType) &&
+                !string.Equals(result.DeploymentType, expectedDeploymentType.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Customer '{result.CustomerCode}' is configured for '{result.DeploymentType}' deployment, not '{expectedDeploymentType.Trim()}'.";
+                return result;
+            }
+
+            try
+            {
+                serverHost = DecryptTechField(serverHost);
+                dbName = DecryptTechField(dbName);
+                dbUser = DecryptTechField(dbUser);
+                dbPassword = DecryptTechField(dbPassword);
+                rawConnStr = DecryptTechField(rawConnStr);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to decrypt Client_Technical_Config for Client_Id={ClientId}, Product={ProductCode}", result.ClientId, normalizedProduct);
+                result.IsAllowed = false;
+                result.RejectionReason = "Failed to decrypt tenant database configuration.";
+                return result;
+            }
+
+            string? resolvedConnStr = string.IsNullOrWhiteSpace(rawConnStr) ? null : rawConnStr.Trim();
+              if (!string.IsNullOrWhiteSpace(resolvedConnStr))
+            {
+                try
+                {
+                    var builder = new SqlConnectionStringBuilder(resolvedConnStr);
+                    if (!resolvedConnStr.Contains("MultipleActiveResultSets", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.MultipleActiveResultSets = true;
+                    }
+                    if (!resolvedConnStr.Contains("TrustServerCertificate", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.TrustServerCertificate = true;
+                    }
+                    resolvedConnStr = builder.ConnectionString;
+                }
+                catch
+                {
+                    // Keep trimmed raw connection string if custom keywords prevent parsing.
+                }
+            }
+            //else if (!string.IsNullOrWhiteSpace(serverHost) &&
+            //    !string.IsNullOrWhiteSpace(serverHost) &&
+            //    !string.IsNullOrWhiteSpace(dbName) &&
+            //    !string.IsNullOrWhiteSpace(dbUser) &&
+            //    !string.IsNullOrWhiteSpace(dbPassword))
+            //{
+            //    var builder = new SqlConnectionStringBuilder
+            //    {
+            //        DataSource = port.HasValue && port.Value > 0 && port.Value != 1433
+            //            ? $"{serverHost.Trim()},{port.Value}"
+            //            : serverHost.Trim(),
+            //        InitialCatalog = dbName.Trim(),
+            //        UserID = dbUser.Trim(),
+            //        Password = dbPassword,
+            //        MultipleActiveResultSets = true,
+            //        TrustServerCertificate = true
+            //    };
+            //    resolvedConnStr = builder.ConnectionString;
+            //}
+            else
+            {
+                resolvedConnStr = BuildSqlConnectionString(serverHost, port, dbName, dbUser, dbPassword);
+            }
+
+            if (string.IsNullOrWhiteSpace(resolvedConnStr))
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"No valid database connection string configured for '{result.CustomerCode}' ({normalizedProduct}).";
+                return result;
+            }
+
+            string? encryptedConnStr = EncryptTechField(resolvedConnStr);
+            if (string.IsNullOrWhiteSpace(encryptedConnStr))
+            {
+                result.IsAllowed = false;
+                result.RejectionReason = $"Failed to encrypt database connection string for '{result.CustomerCode}' ({normalizedProduct}).";
+                return result;
+            }
+
+            result.ConnectionString = encryptedConnStr;
+            result.IsAllowed = true;
+            return result;
+        }
+
+        public async Task<ResolveBiometricDeviceResponseDto?> ResolveBiometricDeviceAsync(
+            string? deviceSerial,
+            string? macAddress,
+            string productCode = "HRMS",
+            CancellationToken cancellationToken = default)
+        {
+            string normSerial = NormalizeBiometricSerial(deviceSerial);
+            string normMac = NormalizeBiometricSerial(macAddress);
+            if (string.IsNullOrEmpty(normSerial) && string.IsNullOrEmpty(normMac))
+            {
+                return null;
+            }
+
+            string normalizedProduct = string.IsNullOrWhiteSpace(productCode)
+                ? "HRMS"
+                : productCode.Trim().ToUpperInvariant();
+
+            string lookupA = !string.IsNullOrEmpty(normSerial) ? normSerial : normMac;
+            string lookupB = !string.IsNullOrEmpty(normMac) ? normMac : normSerial;
+
+            using var conn = (SqlConnection)await _connectionFactory.CreateConnectionAsync(cancellationToken);
+            await EnsureBiometricDevicesTableAsync(conn, cancellationToken);
+
+            const string sql = @"
+                SELECT TOP 1
+                    Client_Id,
+                    Customer_Code,
+                    Product_Code,
+                    Device_Serial
+                FROM dbo.Client_Biometric_Devices
+                WHERE Is_Active = 'Y'
+                  AND UPPER(LTRIM(RTRIM(Product_Code))) = @ProductCode
+                  AND Normalized_Serial IN (@NormSerial, @NormMac);";
+
+            using var cmd = new SqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("@ProductCode", normalizedProduct);
+            cmd.Parameters.AddWithValue("@NormSerial", lookupA);
+            cmd.Parameters.AddWithValue("@NormMac", lookupB);
+
+            using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                return null;
+            }
+
+            return new ResolveBiometricDeviceResponseDto
+            {
+                ClientId = Convert.ToInt32(reader["Client_Id"]),
+                CustomerCode = reader["Customer_Code"] == DBNull.Value ? null : reader["Customer_Code"].ToString(),
+                ProductCode = reader["Product_Code"]?.ToString() ?? normalizedProduct,
+                MatchedSerial = reader["Device_Serial"]?.ToString() ?? string.Empty
+            };
+        }
+
+        public async Task<SyncBiometricDevicesResponseDto> SyncBiometricDevicesAsync(
+            SyncBiometricDevicesRequestDto dto,
+            CancellationToken cancellationToken = default)
+        {
+            string normalizedProduct = string.IsNullOrWhiteSpace(dto.ProductCode)
+                ? "HRMS"
+                : dto.ProductCode.Trim().ToUpperInvariant();
+
+            var response = new SyncBiometricDevicesResponseDto
+            {
+                ClientId = dto.ClientId,
+                ProductCode = normalizedProduct
+            };
+
+            var rawSerials = dto.DeviceSerials ?? new List<string>();
+            var uniqueSerials = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string? raw in rawSerials)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                string norm = NormalizeBiometricSerial(raw);
+                if (!string.IsNullOrEmpty(norm) && !uniqueSerials.ContainsKey(norm))
+                {
+                    uniqueSerials[norm] = raw.Trim();
+                }
+            }
+
+            if (uniqueSerials.Count == 0)
+            {
+                return response;
+            }
+
+            using var conn = (SqlConnection)await _connectionFactory.CreateConnectionAsync(cancellationToken);
+            await EnsureBiometricDevicesTableAsync(conn, cancellationToken);
+
+            string? customerCode = string.IsNullOrWhiteSpace(dto.CustomerCode)
+                ? null
+                : dto.CustomerCode.Trim().ToUpperInvariant();
+
+            foreach (var kvp in uniqueSerials)
+            {
+                string normSerial = kvp.Key;
+                string rawSerial = kvp.Value;
+
+                int? existingOwnerClientId = null;
+                int? existingMappingId = null;
+
+                const string checkSql = @"
+                    SELECT TOP 1 Mapping_Id, Client_Id
+                    FROM dbo.Client_Biometric_Devices
+                    WHERE Is_Active = 'Y'
+                      AND UPPER(LTRIM(RTRIM(Product_Code))) = @ProductCode
+                      AND Normalized_Serial = @NormalizedSerial;";
+
+                using (var checkCmd = new SqlCommand(checkSql, conn))
+                {
+                    checkCmd.Parameters.AddWithValue("@ProductCode", normalizedProduct);
+                    checkCmd.Parameters.AddWithValue("@NormalizedSerial", normSerial);
+
+                    using var r = await checkCmd.ExecuteReaderAsync(cancellationToken);
+                    if (await r.ReadAsync(cancellationToken))
+                    {
+                        existingMappingId = Convert.ToInt32(r["Mapping_Id"]);
+                        existingOwnerClientId = Convert.ToInt32(r["Client_Id"]);
+                    }
+                }
+
+                if (existingOwnerClientId.HasValue && existingOwnerClientId.Value != dto.ClientId)
+                {
+                    _logger.LogWarning(
+                        "Biometric device serial '{DeviceSerial}' (normalized '{NormalizedSerial}') for product '{ProductCode}' is already registered to Client_Id {OwnerClientId}; skipping registration for Client_Id {RequestedClientId}.",
+                        rawSerial, normSerial, normalizedProduct, existingOwnerClientId.Value, dto.ClientId);
+                    response.SkippedConflictCount++;
+                    response.ConflictingSerials.Add(rawSerial);
+                    continue;
+                }
+
+                if (existingMappingId.HasValue)
+                {
+                    const string updateSql = @"
+                        UPDATE dbo.Client_Biometric_Devices
+                        SET Device_Serial = @DeviceSerial,
+                            Customer_Code = COALESCE(@CustomerCode, Customer_Code),
+                            Modified_Date = GETDATE()
+                        WHERE Mapping_Id = @MappingId;";
+
+                    using var updCmd = new SqlCommand(updateSql, conn);
+                    updCmd.Parameters.AddWithValue("@MappingId", existingMappingId.Value);
+                    updCmd.Parameters.AddWithValue("@DeviceSerial", rawSerial);
+                    updCmd.Parameters.AddWithValue("@CustomerCode", (object?)customerCode ?? DBNull.Value);
+                    await updCmd.ExecuteNonQueryAsync(cancellationToken);
+                }
+                else
+                {
+                    const string insertSql = @"
+                        INSERT INTO dbo.Client_Biometric_Devices
+                        (
+                            Client_Id, Customer_Code, Product_Code, Device_Serial, Normalized_Serial, Is_Active, Created_Date
+                        )
+                        VALUES
+                        (
+                            @ClientId, @CustomerCode, @ProductCode, @DeviceSerial, @NormalizedSerial, 'Y', GETDATE()
+                        );";
+
+                    using var insCmd = new SqlCommand(insertSql, conn);
+                    insCmd.Parameters.AddWithValue("@ClientId", dto.ClientId);
+                    insCmd.Parameters.AddWithValue("@CustomerCode", (object?)customerCode ?? DBNull.Value);
+                    insCmd.Parameters.AddWithValue("@ProductCode", normalizedProduct);
+                    insCmd.Parameters.AddWithValue("@DeviceSerial", rawSerial);
+                    insCmd.Parameters.AddWithValue("@NormalizedSerial", normSerial);
+                    await insCmd.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                response.SyncedCount++;
+            }
+
+            return response;
+        }
+
+        private static string NormalizeBiometricSerial(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return string.Empty;
+            var chars = value.Trim().ToUpperInvariant();
+            var sb = new System.Text.StringBuilder(chars.Length);
+            foreach (char c in chars)
+            {
+                if (c != ':' && c != '-' && !char.IsWhiteSpace(c))
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static async Task EnsureBiometricDevicesTableAsync(SqlConnection conn, CancellationToken cancellationToken)
+        {
+            const string ddlSql = @"
+                IF OBJECT_ID('dbo.Client_Biometric_Devices', 'U') IS NULL
+                BEGIN
+                    CREATE TABLE dbo.Client_Biometric_Devices (
+                        Mapping_Id        INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+                        Client_Id         INT NOT NULL,
+                        Customer_Code     VARCHAR(50) NULL,
+                        Product_Code      VARCHAR(20) NOT NULL CONSTRAINT DF_ClientBioDev_Product DEFAULT 'HRMS',
+                        Device_Serial     NVARCHAR(200) NOT NULL,
+                        Normalized_Serial NVARCHAR(200) NOT NULL,
+                        Is_Active         CHAR(1) NOT NULL CONSTRAINT DF_ClientBioDev_IsActive DEFAULT 'Y',
+                        Created_Date      DATETIME NOT NULL CONSTRAINT DF_ClientBioDev_Created DEFAULT GETDATE(),
+                        Modified_Date     DATETIME NULL
+                    );
+                    CREATE UNIQUE NONCLUSTERED INDEX UX_Client_Biometric_Devices_ActiveSerial
+                        ON dbo.Client_Biometric_Devices (Product_Code, Normalized_Serial)
+                        WHERE Is_Active = 'Y';
+                END";
+
+            using var cmd = new SqlCommand(ddlSql, conn);
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
         }
     }
 }

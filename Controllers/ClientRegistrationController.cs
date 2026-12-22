@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.AspNetCore.Mvc;
 using PROWESS_CRM.Models;
 using PROWESS_CRM.Services;
@@ -10,13 +12,16 @@ namespace PROWESS_CRM.Controllers
     public class ClientRegistrationController : ControllerBase
     {
         private readonly IClientRegistrationService _registrationService;
+        private readonly IConfiguration _configuration;
         private readonly ILogger<ClientRegistrationController> _logger;
 
         public ClientRegistrationController(
             IClientRegistrationService registrationService,
+            IConfiguration configuration,
             ILogger<ClientRegistrationController> logger)
         {
             _registrationService = registrationService;
+            _configuration = configuration;
             _logger = logger;
         }
 
@@ -299,6 +304,161 @@ namespace PROWESS_CRM.Controllers
             }
             var success = await _registrationService.DeleteDocumentAsync(documentId, userId, cancellationToken);
             return Ok(ApiResponse<bool>.SuccessResponse(success, "Document deleted successfully."));
+        }
+
+        /// <summary>
+        /// Server-to-server tenant lookup by Customer_Code for centralized Prowess applications.
+        /// Protected by X-CRM-Sync-Key header.
+        /// </summary>
+        [HttpGet("ResolveTenant")]
+        [ProducesResponseType(typeof(ApiResponse<TenantResolutionDto>), StatusCodes.Status200OK)]
+        public async Task<IActionResult> ResolveTenant(
+            [FromQuery] string customerCode,
+            [FromQuery] string productCode = "ERP",
+            [FromQuery] string? deploymentType = null,
+            CancellationToken cancellationToken = default)
+        {
+            var keyError = ValidateInternalRegistryKey();
+            if (keyError != null) return keyError;
+
+            if (string.IsNullOrWhiteSpace(customerCode))
+            {
+                return BadRequest(ApiResponse<TenantResolutionDto>.FailureResponse("customerCode is required."));
+            }
+
+            var tenant = await _registrationService.ResolveTenantAsync(
+                customerCode,
+                null,
+                productCode,
+                deploymentType,
+                cancellationToken);
+
+            if (tenant == null)
+            {
+                return NotFound(ApiResponse<TenantResolutionDto>.FailureResponse($"Customer code '{customerCode.Trim()}' was not found."));
+            }
+
+            return Ok(ApiResponse<TenantResolutionDto>.SuccessResponse(tenant));
+        }
+
+        /// <summary>
+        /// Server-to-server tenant lookup by Client_Id for authenticated multi-tenant requests.
+        /// Protected by X-CRM-Sync-Key header.
+        /// </summary>
+        [HttpGet("ResolveTenantByClientId")]
+        [ProducesResponseType(typeof(ApiResponse<TenantResolutionDto>), StatusCodes.Status200OK)]
+        public async Task<IActionResult> ResolveTenantByClientId(
+            [FromQuery] int clientId,
+            [FromQuery] string productCode = "ERP",
+            [FromQuery] string? deploymentType = null,
+            CancellationToken cancellationToken = default)
+        {
+            var keyError = ValidateInternalRegistryKey();
+            if (keyError != null) return keyError;
+
+            if (clientId <= 0)
+            {
+                return BadRequest(ApiResponse<TenantResolutionDto>.FailureResponse("Valid clientId is required."));
+            }
+
+            var tenant = await _registrationService.ResolveTenantAsync(
+                null,
+                clientId,
+                productCode,
+                deploymentType,
+                cancellationToken);
+
+            if (tenant == null)
+            {
+                return NotFound(ApiResponse<TenantResolutionDto>.FailureResponse($"Client ID {clientId} was not found."));
+            }
+
+            return Ok(ApiResponse<TenantResolutionDto>.SuccessResponse(tenant));
+        }
+
+        /// <summary>
+        /// Resolves Client_Id from a biometric device serial number or MAC address.
+        /// Protected by X-CRM-Sync-Key header.
+        /// </summary>
+        [HttpGet("ResolveBiometricDevice")]
+        [ProducesResponseType(typeof(ApiResponse<ResolveBiometricDeviceResponseDto>), StatusCodes.Status200OK)]
+        public async Task<IActionResult> ResolveBiometricDevice(
+            [FromQuery] string? deviceSerial = null,
+            [FromQuery] string? macAddress = null,
+            [FromQuery] string productCode = "HRMS",
+            CancellationToken cancellationToken = default)
+        {
+            var keyError = ValidateInternalRegistryKey();
+            if (keyError != null) return keyError;
+
+            if (string.IsNullOrWhiteSpace(deviceSerial) && string.IsNullOrWhiteSpace(macAddress))
+            {
+                return BadRequest(ApiResponse<ResolveBiometricDeviceResponseDto>.FailureResponse("deviceSerial or macAddress is required."));
+            }
+
+            var match = await _registrationService.ResolveBiometricDeviceAsync(
+                deviceSerial,
+                macAddress,
+                productCode,
+                cancellationToken);
+
+            if (match == null)
+            {
+                return NotFound(ApiResponse<ResolveBiometricDeviceResponseDto>.FailureResponse("Biometric device is not registered."));
+            }
+
+            return Ok(ApiResponse<ResolveBiometricDeviceResponseDto>.SuccessResponse(match));
+        }
+
+        /// <summary>
+        /// Registers or updates biometric device serials/MACs for a client.
+        /// Protected by X-CRM-Sync-Key header.
+        /// </summary>
+        [HttpPost("SyncBiometricDevices")]
+        [ProducesResponseType(typeof(ApiResponse<SyncBiometricDevicesResponseDto>), StatusCodes.Status200OK)]
+        public async Task<IActionResult> SyncBiometricDevices(
+            [FromBody] SyncBiometricDevicesRequestDto dto,
+            CancellationToken cancellationToken = default)
+        {
+            var keyError = ValidateInternalRegistryKey();
+            if (keyError != null) return keyError;
+
+            if (dto == null || dto.ClientId <= 0)
+            {
+                return BadRequest(ApiResponse<SyncBiometricDevicesResponseDto>.FailureResponse("Valid clientId is required."));
+            }
+
+            var result = await _registrationService.SyncBiometricDevicesAsync(dto, cancellationToken);
+            return Ok(ApiResponse<SyncBiometricDevicesResponseDto>.SuccessResponse(result));
+        }
+
+        private IActionResult? ValidateInternalRegistryKey()
+        {
+            string? configuredKey = _configuration["TenantRegistry:ApiKey"];
+            if (string.IsNullOrWhiteSpace(configuredKey))
+            {
+                configuredKey = _configuration["CrmSync:ApiKey"];
+            }
+
+            if (string.IsNullOrWhiteSpace(configuredKey))
+            {
+                _logger.LogError("TenantRegistry:ApiKey is not configured in CRM appsettings.");
+                return StatusCode(
+                    StatusCodes.Status503ServiceUnavailable,
+                    ApiResponse<TenantResolutionDto>.FailureResponse("Tenant registry API key is not configured on CRM."));
+            }
+
+            string providedKey = Request.Headers["X-CRM-Sync-Key"].ToString().Trim();
+            byte[] expectedBytes = Encoding.UTF8.GetBytes(configuredKey.Trim());
+            byte[] providedBytes = Encoding.UTF8.GetBytes(providedKey);
+
+            if (expectedBytes.Length != providedBytes.Length ||
+                !CryptographicOperations.FixedTimeEquals(expectedBytes, providedBytes))
+            {
+                return Unauthorized(ApiResponse<TenantResolutionDto>.FailureResponse("Invalid or missing X-CRM-Sync-Key."));
+            }
+
+            return null;
         }
     }
 }

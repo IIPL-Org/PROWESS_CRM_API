@@ -19,13 +19,13 @@ namespace PROWESS_CRM.Services
     public class AuthService : IAuthService
     {
         private readonly IUserRepository _userRepository;
-        private readonly IProductService _productService;
+        private readonly ICrmSuiteService _crmSuiteService;
         private readonly IConfiguration _configuration;
 
-        public AuthService(IUserRepository userRepository, IProductService productService, IConfiguration configuration)
+        public AuthService(IUserRepository userRepository, ICrmSuiteService crmSuiteService, IConfiguration configuration)
         {
             _userRepository = userRepository;
-            _productService = productService;
+            _crmSuiteService = crmSuiteService;
             _configuration = configuration;
         }
 
@@ -84,8 +84,17 @@ namespace PROWESS_CRM.Services
             // 4. Update LastLogin timestamp in DB asynchronously
             await _userRepository.UpdateLastLoginAsync(user.UserId);
 
-            // 5. Fetch accessible products for this user
-            var permittedProducts = (await _productService.GetProductsForUserAsync(user.UserId)).ToList();
+            // 5. Fetch accessible Prowess360 suites for this staff user (from Crm_Suite_Master / User_Suites)
+            var permittedSuites = await _crmSuiteService.GetSuitesForUserAsync(user.UserId);
+            var permittedProducts = permittedSuites.Select(s => new ProductDto
+            {
+                ProductId = s.SuiteId,
+                ProductCode = s.SuiteCode,
+                ProductName = s.SuiteName,
+                Description = s.Description,
+                IconName = s.IconName,
+                ThemeColor = s.ThemeColor
+            }).ToList();
             if (permittedProducts.Count == 0)
             {
                 return new LoginResponse
@@ -141,7 +150,12 @@ namespace PROWESS_CRM.Services
                     Username = user.Username,
                     Email = user.Email,
                     FullName = user.FullName,
-                    Role = user.Role
+                    RoleId = user.RoleId,
+                    RoleCode = user.RoleCode,
+                    Role = user.Role,
+                    AssignedRoleIds = user.AssignedRoleIds,
+                    AssignedRoleCodes = user.AssignedRoleCodes,
+                    AssignedRoleNames = user.AssignedRoleNames
                 },
                 PermittedProducts = permittedProducts,
                 ActiveProductCode = activeProduct
@@ -159,7 +173,12 @@ namespace PROWESS_CRM.Services
                 Username = user.Username,
                 Email = user.Email,
                 FullName = user.FullName,
-                Role = user.Role
+                RoleId = user.RoleId,
+                RoleCode = user.RoleCode,
+                Role = user.Role,
+                AssignedRoleIds = user.AssignedRoleIds,
+                AssignedRoleCodes = user.AssignedRoleCodes,
+                AssignedRoleNames = user.AssignedRoleNames
             };
         }
 
@@ -197,12 +216,24 @@ namespace PROWESS_CRM.Services
             var securityKey = new SymmetricSecurityKey(keyBytes);
             var credentials = new SigningCredentials(securityKey, SecurityAlgorithms.HmacSha256);
 
+            var roleIdsCsv = user.AssignedRoleIds != null && user.AssignedRoleIds.Count > 0
+                ? string.Join(",", user.AssignedRoleIds)
+                : (user.RoleId?.ToString() ?? string.Empty);
+
+            var roleCodesCsv = user.AssignedRoleCodes != null && user.AssignedRoleCodes.Count > 0
+                ? string.Join(",", user.AssignedRoleCodes)
+                : (user.RoleCode ?? string.Empty);
+
             var claims = new[]
             {
                 new Claim(ClaimTypes.NameIdentifier, user.UserId.ToString()),
                 new Claim(ClaimTypes.Name, user.Username ?? string.Empty),
                 new Claim(ClaimTypes.Email, user.Email ?? string.Empty),
                 new Claim(ClaimTypes.Role, user.Role ?? "User"),
+                new Claim("RoleId", user.RoleId?.ToString() ?? string.Empty),
+                new Claim("RoleIds", roleIdsCsv),
+                new Claim("RoleCode", user.RoleCode ?? string.Empty),
+                new Claim("RoleCodes", roleCodesCsv),
                 new Claim("FullName", user.FullName ?? string.Empty)
             };
 

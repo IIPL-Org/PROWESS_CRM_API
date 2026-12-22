@@ -1,4 +1,4 @@
-﻿using System.Security.Claims;
+using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using PROWESS_CRM.Models;
@@ -12,11 +12,13 @@ namespace PROWESS_CRM.Controllers
     public class ProductController : ControllerBase
     {
         private readonly IProductService _productService;
+        private readonly ICrmSuiteService _crmSuiteService;
         private readonly ILogger<ProductController> _logger;
 
-        public ProductController(IProductService productService, ILogger<ProductController> logger)
+        public ProductController(IProductService productService, ICrmSuiteService crmSuiteService, ILogger<ProductController> logger)
         {
             _productService = productService;
+            _crmSuiteService = crmSuiteService;
             _logger = logger;
         }
 
@@ -58,7 +60,16 @@ namespace PROWESS_CRM.Controllers
 
             try
             {
-                var products = await _productService.GetProductsForUserAsync(userId, cancellationToken);
+                var suites = await _crmSuiteService.GetSuitesForUserAsync(userId, cancellationToken);
+                var products = suites.Select(s => new ProductDto
+                {
+                    ProductId = s.SuiteId,
+                    ProductCode = s.SuiteCode,
+                    ProductName = s.SuiteName,
+                    Description = s.Description,
+                    IconName = s.IconName,
+                    ThemeColor = s.ThemeColor
+                });
                 return Ok(ApiResponse<IEnumerable<ProductDto>>.SuccessResponse(products, "User products retrieved successfully."));
             }
             catch (Exception ex)

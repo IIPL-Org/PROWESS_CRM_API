@@ -51,6 +51,11 @@ namespace PROWESS_CRM.Models
         public string Username { get; set; } = string.Empty;
         public string Email { get; set; } = string.Empty;
         public string FullName { get; set; } = string.Empty;
+        public int? RoleId { get; set; }
+        public string? RoleCode { get; set; }
         public string Role { get; set; } = string.Empty;
+        public List<int> AssignedRoleIds { get; set; } = new List<int>();
+        public List<string> AssignedRoleCodes { get; set; } = new List<string>();
+        public List<string> AssignedRoleNames { get; set; } = new List<string>();
     }
 }
