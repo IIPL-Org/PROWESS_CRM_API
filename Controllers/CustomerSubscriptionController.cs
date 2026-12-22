@@ -12,6 +12,7 @@ namespace PROWESS_CRM.Controllers
     [Produces("application/json")]
     public class CustomerSubscriptionController : ControllerBase
     {
+        private const string ReadOnlyDeniedMessage = "Support analysts can view Customer Subscriptions but not change it. Ask a super administrator.";
         private readonly ISubscriptionAdminService _service;
 
         public CustomerSubscriptionController(ISubscriptionAdminService service)
@@ -38,7 +39,7 @@ namespace PROWESS_CRM.Controllers
         [HttpPost("save")]
         public async Task<IActionResult> Save([FromBody] SaveCustomerSubscriptionRequest request, CancellationToken cancellationToken = default)
         {
-            if (!IsSuperAdmin()) return Forbid();
+            if (!IsSuperAdmin()) return StatusCode(StatusCodes.Status403Forbidden, ApiResponse<CustomerSubscriptionRowDto>.FailureResponse(ReadOnlyDeniedMessage));
             var (userId, userName) = GetActor();
             var (success, message, data) = await _service.SaveSubscriptionAsync(request, userId, userName, cancellationToken);
             if (!success) return BadRequest(ApiResponse<CustomerSubscriptionRowDto>.FailureResponse(message));
@@ -48,9 +49,9 @@ namespace PROWESS_CRM.Controllers
         [HttpPatch("{subscriptionId:int}/status")]
         public async Task<IActionResult> UpdateStatus(int subscriptionId, [FromBody] UpdateSubscriptionStatusRequest request, CancellationToken cancellationToken = default)
         {
-            if (!IsSuperAdmin()) return Forbid();
+            if (!IsSuperAdmin()) return StatusCode(StatusCodes.Status403Forbidden, ApiResponse<CustomerSubscriptionRowDto>.FailureResponse(ReadOnlyDeniedMessage));
             var (userId, userName) = GetActor();
-            var (success, message, data) = await _service.UpdateStatusAsync(subscriptionId, request.SubscriptionStatus, userId, userName, cancellationToken);
+            var (success, message, data) = await _service.UpdateStatusAsync(subscriptionId, request.SubscriptionStatus, request.Reason, userId, userName, cancellationToken);
             if (!success) return BadRequest(ApiResponse<CustomerSubscriptionRowDto>.FailureResponse(message));
             return Ok(ApiResponse<CustomerSubscriptionRowDto>.SuccessResponse(data!, message));
         }
@@ -58,7 +59,7 @@ namespace PROWESS_CRM.Controllers
         [HttpPost("{subscriptionId:int}/extend")]
         public async Task<IActionResult> ExtendValidity(int subscriptionId, [FromBody] ExtendSubscriptionRequest request, CancellationToken cancellationToken = default)
         {
-            if (!IsSuperAdmin()) return Forbid();
+            if (!IsSuperAdmin()) return StatusCode(StatusCodes.Status403Forbidden, ApiResponse<CustomerSubscriptionRowDto>.FailureResponse(ReadOnlyDeniedMessage));
             var (userId, userName) = GetActor();
             var (success, message, data) = await _service.ExtendValidityAsync(subscriptionId, request.NewEndDate, userId, userName, cancellationToken);
             if (!success) return BadRequest(ApiResponse<CustomerSubscriptionRowDto>.FailureResponse(message));
@@ -66,11 +67,11 @@ namespace PROWESS_CRM.Controllers
         }
 
         [HttpPost("{subscriptionId:int}/renew")]
-        public async Task<IActionResult> Renew(int subscriptionId, CancellationToken cancellationToken = default)
+        public async Task<IActionResult> Renew(int subscriptionId, [FromBody] RenewSubscriptionRequest? request = null, CancellationToken cancellationToken = default)
         {
-            if (!IsSuperAdmin()) return Forbid();
+            if (!IsSuperAdmin()) return StatusCode(StatusCodes.Status403Forbidden, ApiResponse<CustomerSubscriptionRowDto>.FailureResponse(ReadOnlyDeniedMessage));
             var (userId, userName) = GetActor();
-            var (success, message, data) = await _service.RenewAsync(subscriptionId, userId, userName, cancellationToken);
+            var (success, message, data) = await _service.RenewAsync(subscriptionId, request?.NewEndDate, userId, userName, cancellationToken);
             if (!success) return BadRequest(ApiResponse<CustomerSubscriptionRowDto>.FailureResponse(message));
             return Ok(ApiResponse<CustomerSubscriptionRowDto>.SuccessResponse(data!, message));
         }
@@ -80,6 +81,13 @@ namespace PROWESS_CRM.Controllers
         {
             var data = await _service.GetHistoryAsync(subscriptionCode, cancellationToken);
             return Ok(ApiResponse<IEnumerable<SubscriptionAuditItemDto>>.SuccessResponse(data, "History retrieved."));
+        }
+
+        [HttpGet("matrix")]
+        public async Task<IActionResult> GetMatrix([FromQuery] string? search = null, CancellationToken cancellationToken = default)
+        {
+            var data = await _service.GetMatrixAsync(search, cancellationToken);
+            return Ok(ApiResponse<CustomerProductMatrixDto>.SuccessResponse(data, "Customer product matrix retrieved."));
         }
 
         private bool IsSuperAdmin()

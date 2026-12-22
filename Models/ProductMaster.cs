@@ -28,8 +28,17 @@ namespace PROWESS_CRM.Models
         public string ThemeColor { get; set; } = "#3b82f6";
     }
 
+    public class ProductCustomerPreviewDto
+    {
+        public int ClientId { get; set; }
+        public string CustomerCode { get; set; } = string.Empty;
+        public string ClientName { get; set; } = string.Empty;
+        public string SubscriptionStatus { get; set; } = string.Empty;
+        public DateTime? EndDate { get; set; }
+    }
+
     /// <summary>
-    /// Full Product Master admin DTO for Products &amp; Subscriptions (Section 2.1).
+    /// Full Product Master admin DTO for Products &amp; Subscriptions (Section 4).
     /// </summary>
     public class ProductAdminDto
     {
@@ -42,15 +51,21 @@ namespace PROWESS_CRM.Models
         public bool IsStandalone { get; set; } = true;
         public bool IsSuiteApp { get; set; } = true;
         public string? AppIdentifier { get; set; }
+        public string? AndroidPackage { get; set; }
+        public string? IosBundle { get; set; }
         public string? CurrentVersion { get; set; }
+        public string? WebPublishRef { get; set; }
+        public string? MobilePublishRef { get; set; }
         public string? Description { get; set; }
         public string? IconName { get; set; }
         public string ThemeColor { get; set; } = "#2563eb";
         public int SortOrder { get; set; } = 0;
         public int SubscriptionCount { get; set; } = 0;
+        public string Status { get; set; } = "Active"; // Active | Draft | Inactive | Planned
         public bool IsActive { get; set; } = true;
         public DateTime CreatedDate { get; set; }
         public DateTime? UpdatedDate { get; set; }
+        public List<ProductCustomerPreviewDto> Customers { get; set; } = new();
     }
 
     public class CreateProductAdminRequest
@@ -63,12 +78,15 @@ namespace PROWESS_CRM.Models
         public bool IsStandalone { get; set; } = true;
         public bool IsSuiteApp { get; set; } = true;
         public string? AppIdentifier { get; set; }
+        public string? AndroidPackage { get; set; }
+        public string? IosBundle { get; set; }
         public string? CurrentVersion { get; set; }
+        public string? WebPublishRef { get; set; }
+        public string? MobilePublishRef { get; set; }
         public string? Description { get; set; }
         public string? IconName { get; set; }
         public string? ThemeColor { get; set; }
         public int SortOrder { get; set; } = 0;
-        public bool IsActive { get; set; } = true;
     }
 
     public class UpdateProductAdminRequest
@@ -80,7 +98,11 @@ namespace PROWESS_CRM.Models
         public bool IsStandalone { get; set; } = true;
         public bool IsSuiteApp { get; set; } = true;
         public string? AppIdentifier { get; set; }
+        public string? AndroidPackage { get; set; }
+        public string? IosBundle { get; set; }
         public string? CurrentVersion { get; set; }
+        public string? WebPublishRef { get; set; }
+        public string? MobilePublishRef { get; set; }
         public string? Description { get; set; }
         public string? IconName { get; set; }
         public string? ThemeColor { get; set; }
@@ -90,6 +112,8 @@ namespace PROWESS_CRM.Models
     public class ToggleProductStatusRequest
     {
         public bool IsActive { get; set; }
+        public string? Status { get; set; }
+        public string? Reason { get; set; }
     }
 }
 

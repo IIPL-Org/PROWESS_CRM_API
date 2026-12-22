@@ -9,10 +9,11 @@ namespace PROWESS_CRM.Services
         Task<IEnumerable<CustomerPickerDto>> GetCustomersAsync(CancellationToken cancellationToken = default);
         Task<CustomerSubscriptionsOverviewDto?> GetCustomerOverviewAsync(int clientId, CancellationToken cancellationToken = default);
         Task<(bool Success, string Message, CustomerSubscriptionRowDto? Data)> SaveSubscriptionAsync(SaveCustomerSubscriptionRequest request, int? userId, string? userName, CancellationToken cancellationToken = default);
-        Task<(bool Success, string Message, CustomerSubscriptionRowDto? Data)> UpdateStatusAsync(int subscriptionId, string status, int? userId, string? userName, CancellationToken cancellationToken = default);
+        Task<(bool Success, string Message, CustomerSubscriptionRowDto? Data)> UpdateStatusAsync(int subscriptionId, string status, string? reason, int? userId, string? userName, CancellationToken cancellationToken = default);
         Task<(bool Success, string Message, CustomerSubscriptionRowDto? Data)> ExtendValidityAsync(int subscriptionId, DateTime newEndDate, int? userId, string? userName, CancellationToken cancellationToken = default);
-        Task<(bool Success, string Message, CustomerSubscriptionRowDto? Data)> RenewAsync(int subscriptionId, int? userId, string? userName, CancellationToken cancellationToken = default);
+        Task<(bool Success, string Message, CustomerSubscriptionRowDto? Data)> RenewAsync(int subscriptionId, DateTime? newEndDate, int? userId, string? userName, CancellationToken cancellationToken = default);
         Task<IEnumerable<SubscriptionAuditItemDto>> GetHistoryAsync(string subscriptionCode, CancellationToken cancellationToken = default);
+        Task<CustomerProductMatrixDto> GetMatrixAsync(string? search = null, CancellationToken cancellationToken = default);
     }
 
     public class SubscriptionAdminService : ISubscriptionAdminService
@@ -52,13 +53,14 @@ namespace PROWESS_CRM.Services
             if (request.ClientId <= 0 || string.IsNullOrWhiteSpace(request.ProductCode))
                 return (false, "Customer and Product are required.", null);
 
-            if (request.EndDate.Date < request.StartDate.Date)
-                return (false, "Subscription end date cannot be earlier than start date.", null);
+            if (request.EndDate.Date <= request.StartDate.Date)
+                return (false, "The end date must be after the start date.", null);
 
             if (request.LicenceCount <= 0)
-                return (false, "Licence / user limit must be greater than 0.", null);
+                return (false, "Enter a user limit above 0.", null);
 
             string code = request.ProductCode.Trim().ToUpperInvariant();
+            var existing = await _repository.GetByClientAndProductAsync(request.ClientId, code, cancellationToken);
 
             // Rule 1: Only Prowess ERP can be Core
             if (code.Equals("ERP", StringComparison.OrdinalIgnoreCase))
@@ -72,23 +74,40 @@ namespace PROWESS_CRM.Services
                     return (false, "Only Prowess ERP can be set as the Core product.", null);
                 }
 
-                // Rule 2: Prowess ERP (Core) is mandatory before Business Suite (BST) or any other product can be subscribed
-                var erpSub = await _repository.GetByClientAndProductAsync(request.ClientId, "ERP", cancellationToken);
-                if (erpSub == null)
+                // Rule 2: ERP (Core) is required only for Business Suite (Umbrella app) or Integrated with ERP mode.
+                // Standalone / Individual products (e.g. Planning, Service, CRM, HRMS) can be subscribed independently.
+                string effectiveMode = existing != null
+                    ? (existing.SubscriptionMode ?? "Individual")
+                    : (code.Equals("BST", StringComparison.OrdinalIgnoreCase) ? "Umbrella app" : (request.SubscriptionMode ?? "Individual"));
+
+                bool requiresErp = code.Equals("BST", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(effectiveMode, "Integrated with ERP", StringComparison.OrdinalIgnoreCase);
+
+                if (requiresErp)
                 {
-                    return (false, "Prowess ERP (Core) must be subscribed first before subscribing to Business Suite or other products.", null);
+                    var erpSub = await _repository.GetByClientAndProductAsync(request.ClientId, "ERP", cancellationToken);
+                    if (erpSub == null || (!erpSub.SubscriptionStatus.Equals("Active", StringComparison.OrdinalIgnoreCase) && !erpSub.SubscriptionStatus.Equals("Trial", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        string msg = code.Equals("BST", StringComparison.OrdinalIgnoreCase)
+                            ? "Add Prowess ERP (Core) first before subscribing to Business Suite."
+                            : "Add Prowess ERP (Core) first for 'Integrated with ERP' mode, or select 'Individual' mode for standalone use.";
+                        return (false, msg, null);
+                    }
                 }
 
-                if (code.Equals("BST", StringComparison.OrdinalIgnoreCase))
-                {
-                    request.SubscriptionMode = "Umbrella app";
-                }
+                request.SubscriptionMode = effectiveMode;
             }
 
-            var existing = await _repository.GetByClientAndProductAsync(request.ClientId, code, cancellationToken);
             if (existing != null && request.LicenceCount < existing.LicencesUsed)
             {
-                return (false, $"Licence limit ({request.LicenceCount}) cannot be less than licences currently used ({existing.LicencesUsed}).", null);
+                return (false, $"{existing.LicencesUsed} employees already use {existing.ProductName}. Remove access first or keep the limit at {existing.LicencesUsed} or more.", null);
+            }
+
+            if (existing != null &&
+                (request.SubscriptionStatus.Equals("Suspended", StringComparison.OrdinalIgnoreCase) || request.SubscriptionStatus.Equals("Cancelled", StringComparison.OrdinalIgnoreCase)) &&
+                string.IsNullOrWhiteSpace(request.Reason))
+            {
+                return (false, $"A reason is required when setting status to {request.SubscriptionStatus}.", null);
             }
 
             string shortCode = code.Replace("ERP_", "");
@@ -105,7 +124,7 @@ namespace PROWESS_CRM.Services
                 subCode,
                 existing == null ? "CREATE" : "UPDATE",
                 existing == null ? null : JsonSerializer.Serialize(existing),
-                JsonSerializer.Serialize(after),
+                JsonSerializer.Serialize(new { after, request.Reason }),
                 userId,
                 userName,
                 cancellationToken);
@@ -113,10 +132,13 @@ namespace PROWESS_CRM.Services
             return (true, existing == null ? "Subscription added." : "Subscription updated.", after);
         }
 
-        public async Task<(bool Success, string Message, CustomerSubscriptionRowDto? Data)> UpdateStatusAsync(int subscriptionId, string status, int? userId, string? userName, CancellationToken cancellationToken = default)
+        public async Task<(bool Success, string Message, CustomerSubscriptionRowDto? Data)> UpdateStatusAsync(int subscriptionId, string status, string? reason, int? userId, string? userName, CancellationToken cancellationToken = default)
         {
             var existing = await _repository.GetSubscriptionByIdAsync(subscriptionId, cancellationToken);
             if (existing == null) return (false, "Subscription not found.", null);
+
+            if (status.Equals("Suspended", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(reason))
+                return (false, "A reason is required to suspend a subscription.", null);
 
             await _repository.UpdateStatusAsync(subscriptionId, status, userId, cancellationToken);
             var after = await _repository.GetSubscriptionByIdAsync(subscriptionId, cancellationToken);
@@ -126,7 +148,7 @@ namespace PROWESS_CRM.Services
                 existing.SubscriptionCode ?? subscriptionId.ToString(),
                 $"STATUS_{status.ToUpperInvariant().Replace(" ", "_")}",
                 JsonSerializer.Serialize(new { existing.SubscriptionStatus }),
-                JsonSerializer.Serialize(new { SubscriptionStatus = status }),
+                JsonSerializer.Serialize(new { SubscriptionStatus = status, Reason = reason }),
                 userId,
                 userName,
                 cancellationToken);
@@ -139,8 +161,8 @@ namespace PROWESS_CRM.Services
             var existing = await _repository.GetSubscriptionByIdAsync(subscriptionId, cancellationToken);
             if (existing == null) return (false, "Subscription not found.", null);
 
-            if (existing.StartDate.HasValue && newEndDate.Date < existing.StartDate.Value.Date)
-                return (false, "New end date cannot be before start date.", null);
+            if (existing.StartDate.HasValue && newEndDate.Date <= existing.StartDate.Value.Date)
+                return (false, "The end date must be after the start date.", null);
 
             await _repository.ExtendValidityAsync(subscriptionId, newEndDate, userId, cancellationToken);
             var after = await _repository.GetSubscriptionByIdAsync(subscriptionId, cancellationToken);
@@ -148,17 +170,17 @@ namespace PROWESS_CRM.Services
             await _auditRepository.LogAsync(
                 "CustomerSubscription",
                 existing.SubscriptionCode ?? subscriptionId.ToString(),
-                "EXTEND_VALIDITY",
+                "CHANGE_VALIDITY",
                 JsonSerializer.Serialize(new { existing.EndDate }),
                 JsonSerializer.Serialize(new { EndDate = newEndDate.Date }),
                 userId,
                 userName,
                 cancellationToken);
 
-            return (true, "Subscription validity extended.", after);
+            return (true, "Subscription validity updated.", after);
         }
 
-        public async Task<(bool Success, string Message, CustomerSubscriptionRowDto? Data)> RenewAsync(int subscriptionId, int? userId, string? userName, CancellationToken cancellationToken = default)
+        public async Task<(bool Success, string Message, CustomerSubscriptionRowDto? Data)> RenewAsync(int subscriptionId, DateTime? newEndDate, int? userId, string? userName, CancellationToken cancellationToken = default)
         {
             var existing = await _repository.GetSubscriptionByIdAsync(subscriptionId, cancellationToken);
             if (existing == null) return (false, "Subscription not found.", null);
@@ -166,9 +188,12 @@ namespace PROWESS_CRM.Services
             var baseDate = existing.EndDate.HasValue && existing.EndDate.Value.Date > DateTime.UtcNow.Date
                 ? existing.EndDate.Value.Date
                 : DateTime.UtcNow.Date;
-            var newEndDate = baseDate.AddYears(1);
+            var targetEnd = newEndDate?.Date ?? baseDate.AddDays(365);
 
-            await _repository.RenewAsync(subscriptionId, newEndDate, userId, cancellationToken);
+            if (targetEnd <= DateTime.UtcNow.Date && existing.EndDate.HasValue && targetEnd <= existing.EndDate.Value.Date)
+                return (false, "The new end date must be after the current period.", null);
+
+            await _repository.RenewAsync(subscriptionId, targetEnd, userId, cancellationToken);
             var after = await _repository.GetSubscriptionByIdAsync(subscriptionId, cancellationToken);
 
             await _auditRepository.LogAsync(
@@ -176,15 +201,18 @@ namespace PROWESS_CRM.Services
                 existing.SubscriptionCode ?? subscriptionId.ToString(),
                 "RENEW",
                 JsonSerializer.Serialize(new { existing.EndDate, existing.SubscriptionStatus }),
-                JsonSerializer.Serialize(new { EndDate = newEndDate, SubscriptionStatus = "Active" }),
+                JsonSerializer.Serialize(new { EndDate = targetEnd, SubscriptionStatus = "Active" }),
                 userId,
                 userName,
                 cancellationToken);
 
-            return (true, "Subscription renewed for 1 year.", after);
+            return (true, "Subscription renewed.", after);
         }
 
         public Task<IEnumerable<SubscriptionAuditItemDto>> GetHistoryAsync(string subscriptionCode, CancellationToken cancellationToken = default)
             => _auditRepository.GetByEntityAsync("CustomerSubscription", subscriptionCode, 50, cancellationToken);
+
+        public Task<CustomerProductMatrixDto> GetMatrixAsync(string? search = null, CancellationToken cancellationToken = default)
+            => _repository.GetCustomerProductMatrixAsync(search, cancellationToken);
     }
 }

@@ -50,16 +50,23 @@ namespace PROWESS_CRM.Models
         public DateTime StartDate { get; set; }
         public DateTime EndDate { get; set; }
         public int LicenceCount { get; set; } = 10;
+        public string? Reason { get; set; }
     }
 
     public class UpdateSubscriptionStatusRequest
     {
         public string SubscriptionStatus { get; set; } = string.Empty;
+        public string? Reason { get; set; }
     }
 
     public class ExtendSubscriptionRequest
     {
         public DateTime NewEndDate { get; set; }
+    }
+
+    public class RenewSubscriptionRequest
+    {
+        public DateTime? NewEndDate { get; set; }
     }
 
     public class SubscriptionAuditItemDto
@@ -70,5 +77,51 @@ namespace PROWESS_CRM.Models
         public string? AfterJson { get; set; }
         public string? PerformedByName { get; set; }
         public DateTime PerformedAt { get; set; }
+    }
+
+    public class MatrixProductHeaderDto
+    {
+        public int ProductId { get; set; }
+        public string ProductIdentifier { get; set; } = string.Empty;
+        public string ProductCode { get; set; } = string.Empty;
+        public string ProductName { get; set; } = string.Empty;
+        public string ThemeColor { get; set; } = "#2563eb";
+    }
+
+    public class CustomerMatrixCellDto
+    {
+        public string ProductCode { get; set; } = string.Empty;
+        public string ProductIdentifier { get; set; } = string.Empty;
+        public string ProductName { get; set; } = string.Empty;
+        public string ThemeColor { get; set; } = "#2563eb";
+        public bool IsSubscribed { get; set; }
+        public int? SubscriptionId { get; set; }
+        public string? SubscriptionCode { get; set; }
+        public string? SubscriptionMode { get; set; }
+        public string SubscriptionStatus { get; set; } = "Not Subscribed";
+        public DateTime? StartDate { get; set; }
+        public DateTime? EndDate { get; set; }
+        public string PublishStatus { get; set; } = "Not required"; // Configured | Missing or outdated | Not required
+        public int LicencesUsed { get; set; }
+        public int LicenceCount { get; set; }
+        public string? EnvReference { get; set; }
+        public string? DeploymentType { get; set; }
+        public DateTime? ActivatedDate { get; set; }
+        public DateTime? LastUpdated { get; set; }
+    }
+
+    public class CustomerMatrixRowDto
+    {
+        public int ClientId { get; set; }
+        public string CustomerCode { get; set; } = string.Empty;
+        public string ClientName { get; set; } = string.Empty;
+        public string CustomerStatus { get; set; } = "Active";
+        public List<CustomerMatrixCellDto> Cells { get; set; } = new();
+    }
+
+    public class CustomerProductMatrixDto
+    {
+        public List<MatrixProductHeaderDto> Products { get; set; } = new();
+        public List<CustomerMatrixRowDto> Customers { get; set; } = new();
     }
 }

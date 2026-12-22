@@ -12,6 +12,7 @@ namespace PROWESS_CRM.Controllers
     [Produces("application/json")]
     public class ProductAdminController : ControllerBase
     {
+        private const string ReadOnlyDeniedMessage = "Support analysts can view Product Master but not change it. Ask a super administrator.";
         private readonly IProductAdminService _service;
 
         public ProductAdminController(IProductAdminService service)
@@ -29,7 +30,7 @@ namespace PROWESS_CRM.Controllers
         [HttpGet("{id:int}")]
         public async Task<IActionResult> GetById(int id, CancellationToken cancellationToken = default)
         {
-            var item = await _service.GetByIdAsync(id, cancellationToken);
+            var item = await _service.GetByIdAsync(id, includeCustomers: true, cancellationToken);
             if (item == null)
                 return NotFound(ApiResponse<ProductAdminDto>.FailureResponse("Product not found."));
             return Ok(ApiResponse<ProductAdminDto>.SuccessResponse(item, "Product retrieved."));
@@ -39,7 +40,7 @@ namespace PROWESS_CRM.Controllers
         public async Task<IActionResult> Create([FromBody] CreateProductAdminRequest request, CancellationToken cancellationToken = default)
         {
             if (!IsSuperAdmin())
-                return Forbid();
+                return StatusCode(StatusCodes.Status403Forbidden, ApiResponse<ProductAdminDto>.FailureResponse(ReadOnlyDeniedMessage));
 
             var (userId, userName) = GetActor();
             var (success, message, data) = await _service.CreateAsync(request, userId, userName, cancellationToken);
@@ -53,7 +54,7 @@ namespace PROWESS_CRM.Controllers
         public async Task<IActionResult> Update(int id, [FromBody] UpdateProductAdminRequest request, CancellationToken cancellationToken = default)
         {
             if (!IsSuperAdmin())
-                return Forbid();
+                return StatusCode(StatusCodes.Status403Forbidden, ApiResponse<ProductAdminDto>.FailureResponse(ReadOnlyDeniedMessage));
 
             var (userId, userName) = GetActor();
             var (success, message, data) = await _service.UpdateAsync(id, request, userId, userName, cancellationToken);
@@ -67,28 +68,14 @@ namespace PROWESS_CRM.Controllers
         public async Task<IActionResult> ToggleStatus(int id, [FromBody] ToggleProductStatusRequest request, CancellationToken cancellationToken = default)
         {
             if (!IsSuperAdmin())
-                return Forbid();
+                return StatusCode(StatusCodes.Status403Forbidden, ApiResponse<ProductAdminDto>.FailureResponse(ReadOnlyDeniedMessage));
 
             var (userId, userName) = GetActor();
-            var (success, message, data) = await _service.ToggleStatusAsync(id, request.IsActive, userId, userName, cancellationToken);
+            var (success, message, data) = await _service.ToggleStatusAsync(id, request.IsActive, request.Status, request.Reason, userId, userName, cancellationToken);
             if (!success)
                 return BadRequest(ApiResponse<ProductAdminDto>.FailureResponse(message));
 
             return Ok(ApiResponse<ProductAdminDto>.SuccessResponse(data!, message));
-        }
-
-        [HttpDelete("{id:int}")]
-        public async Task<IActionResult> Delete(int id, CancellationToken cancellationToken = default)
-        {
-            if (!IsSuperAdmin())
-                return Forbid();
-
-            var (userId, userName) = GetActor();
-            var (success, message) = await _service.DeleteAsync(id, userId, userName, cancellationToken);
-            if (!success)
-                return BadRequest(ApiResponse<bool>.FailureResponse(message));
-
-            return Ok(ApiResponse<bool>.SuccessResponse(true, message));
         }
 
         private bool IsSuperAdmin()
