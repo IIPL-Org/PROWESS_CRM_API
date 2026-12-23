@@ -8,7 +8,7 @@ namespace PROWESS_CRM.Services
 {
     public interface IUmbrellaTenantService
     {
-        Task<UmbrellaClientResolutionDto?> ResolveClientAsync(string? customerCode, int? clientId, bool includeSensitiveTechConfig, CancellationToken cancellationToken = default);
+        Task<UmbrellaClientResolutionDto?> ResolveClientAsync(string? customerCode, int? clientId, bool includeSensitiveTechConfig, string? productCode = null, CancellationToken cancellationToken = default);
     }
 
     public class UmbrellaTenantService : IUmbrellaTenantService
@@ -26,6 +26,7 @@ namespace PROWESS_CRM.Services
             string? customerCode,
             int? clientId,
             bool includeSensitiveTechConfig,
+            string? productCode = null,
             CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(customerCode) && (!clientId.HasValue || clientId.Value <= 0))
@@ -213,6 +214,15 @@ namespace PROWESS_CRM.Services
                         TechConfig = tech
                     });
                 }
+            }
+
+            if (!string.IsNullOrWhiteSpace(productCode))
+            {
+                string filter = productCode.Trim();
+                products = products
+                    .Where(p => string.Equals(p.ProductCode, filter, StringComparison.OrdinalIgnoreCase)
+                             || string.Equals(p.ProductIdentifier, filter, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
             }
 
             return new UmbrellaClientResolutionDto

@@ -85,7 +85,16 @@ namespace PROWESS_CRM.Services
             await _userRepository.UpdateLastLoginAsync(user.UserId);
 
             // 5. Fetch accessible Prowess360 suites for this staff user (from Crm_Suite_Master / User_Suites)
-            var permittedSuites = await _crmSuiteService.GetSuitesForUserAsync(user.UserId);
+            // Admin / Super Admin role users get access to all active suites (including ADMIN and TICKET)
+            bool isAdminRole =
+                IsAdminRoleValue(user.RoleCode) ||
+                IsAdminRoleValue(user.Role) ||
+                (user.AssignedRoleCodes != null && user.AssignedRoleCodes.Any(IsAdminRoleValue)) ||
+                (user.AssignedRoleNames != null && user.AssignedRoleNames.Any(IsAdminRoleValue));
+
+            var permittedSuites = isAdminRole
+                ? await _crmSuiteService.GetAllActiveSuitesAsync()
+                : await _crmSuiteService.GetSuitesForUserAsync(user.UserId);
             var permittedProducts = permittedSuites.Select(s => new ProductDto
             {
                 ProductId = s.SuiteId,
@@ -203,6 +212,13 @@ namespace PROWESS_CRM.Services
             }
 
             return PasswordEncryptionHelper.Decrypt(storedPasswordHash);
+        }
+
+        private static bool IsAdminRoleValue(string? val)
+        {
+            if (string.IsNullOrWhiteSpace(val)) return false;
+            var norm = val.Trim().ToUpperInvariant().Replace(" ", "_").Replace("-", "_");
+            return norm is "ADMIN" or "SUPER_ADMIN" or "SUPERADMIN" or "SYSTEM_ADMIN" or "ADMINISTRATOR";
         }
 
         private string GenerateJwtToken(UserMaster user, out DateTime expiresAt)
