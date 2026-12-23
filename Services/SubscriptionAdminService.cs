@@ -76,9 +76,11 @@ namespace PROWESS_CRM.Services
 
                 // Rule 2: ERP (Core) is required only for Business Suite (Umbrella app) or Integrated with ERP mode.
                 // Standalone / Individual products (e.g. Planning, Service, CRM, HRMS) can be subscribed independently.
-                string effectiveMode = existing != null
-                    ? (existing.SubscriptionMode ?? "Individual")
-                    : (code.Equals("BST", StringComparison.OrdinalIgnoreCase) ? "Umbrella app" : (request.SubscriptionMode ?? "Individual"));
+                string effectiveMode = code.Equals("BST", StringComparison.OrdinalIgnoreCase)
+                    ? "Umbrella app"
+                    : (!string.IsNullOrWhiteSpace(request.SubscriptionMode)
+                        ? request.SubscriptionMode
+                        : (existing?.SubscriptionMode ?? "Individual"));
 
                 bool requiresErp = code.Equals("BST", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(effectiveMode, "Integrated with ERP", StringComparison.OrdinalIgnoreCase);

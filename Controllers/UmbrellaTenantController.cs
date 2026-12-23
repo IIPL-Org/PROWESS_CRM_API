@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
@@ -16,6 +17,11 @@ namespace PROWESS_CRM.Controllers
         private readonly IUmbrellaTenantService _service;
         private readonly IConfiguration _configuration;
 
+        private static readonly JsonSerializerOptions SnakeCaseJsonOptions = new()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower
+        };
+
         public UmbrellaTenantController(IUmbrellaTenantService service, IConfiguration configuration)
         {
             _service = service;
@@ -31,17 +37,18 @@ namespace PROWESS_CRM.Controllers
         public async Task<IActionResult> ResolveClientS2S(
             [FromQuery] string? customerCode = null,
             [FromQuery] int? clientId = null,
+            [FromQuery] string? productCode = null,
             [FromHeader(Name = "X-CRM-Sync-Key")] string? crmSyncKey = null,
             CancellationToken cancellationToken = default)
         {
             if (!IsValidSyncKey(crmSyncKey))
-                return Unauthorized(ApiResponse<UmbrellaClientResolutionDto>.FailureResponse("Invalid or missing X-CRM-Sync-Key."));
+                return new JsonResult(ApiResponse<UmbrellaClientResolutionDto>.FailureResponse("Invalid or missing X-CRM-Sync-Key."), SnakeCaseJsonOptions) { StatusCode = StatusCodes.Status401Unauthorized };
 
-            var result = await _service.ResolveClientAsync(customerCode, clientId, includeSensitiveTechConfig: true, cancellationToken);
+            var result = await _service.ResolveClientAsync(customerCode, clientId, includeSensitiveTechConfig: true, productCode, cancellationToken);
             if (result == null)
-                return NotFound(ApiResponse<UmbrellaClientResolutionDto>.FailureResponse("Customer not found."));
+                return new JsonResult(ApiResponse<UmbrellaClientResolutionDto>.FailureResponse("Customer not found."), SnakeCaseJsonOptions) { StatusCode = StatusCodes.Status404NotFound };
 
-            return Ok(ApiResponse<UmbrellaClientResolutionDto>.SuccessResponse(result, "Client and product configuration resolved."));
+            return new JsonResult(ApiResponse<UmbrellaClientResolutionDto>.SuccessResponse(result, "Client and product configuration resolved."), SnakeCaseJsonOptions) { StatusCode = StatusCodes.Status200OK };
         }
 
         /// <summary>
@@ -54,13 +61,14 @@ namespace PROWESS_CRM.Controllers
         public async Task<IActionResult> GetAppConfig(
             [FromQuery] string? customerCode = null,
             [FromQuery] int? clientId = null,
+            [FromQuery] string? productCode = null,
             CancellationToken cancellationToken = default)
         {
-            var result = await _service.ResolveClientAsync(customerCode, clientId, includeSensitiveTechConfig: false, cancellationToken);
+            var result = await _service.ResolveClientAsync(customerCode, clientId, includeSensitiveTechConfig: false, productCode, cancellationToken);
             if (result == null)
-                return NotFound(ApiResponse<UmbrellaClientResolutionDto>.FailureResponse("Customer not found."));
+                return new JsonResult(ApiResponse<UmbrellaClientResolutionDto>.FailureResponse("Customer not found."), SnakeCaseJsonOptions) { StatusCode = StatusCodes.Status404NotFound };
 
-            return Ok(ApiResponse<UmbrellaClientResolutionDto>.SuccessResponse(result, "Umbrella app configuration retrieved."));
+            return new JsonResult(ApiResponse<UmbrellaClientResolutionDto>.SuccessResponse(result, "Umbrella app configuration retrieved."), SnakeCaseJsonOptions) { StatusCode = StatusCodes.Status200OK };
         }
 
         private bool IsValidSyncKey(string? headerValue = null)
